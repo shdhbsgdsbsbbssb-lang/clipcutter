@@ -35,16 +35,13 @@ def publish_youtube(
     privacy: str = "unlisted",
     category_id: str = "22",
 ) -> dict:
-    """Upload one video to YouTube via youtube-uploader-extra (browser automation)."""
+    """Upload one video to YouTube via youtube-uploader-extra (saved browser session)."""
     import platform
     import subprocess
-
-    chrome_user_data = r"C:\Users\kaisc\AppData\Local\Google\Chrome\User Data"
 
     cmd = [
         "youtube-uploader-extra",
         "upload",
-        "--profile", chrome_user_data,
         "--video", str(video_path),
         "--title", title[:100],
         "--description", description[:5000],
@@ -53,10 +50,12 @@ def publish_youtube(
     if tags:
         cmd.extend(["--tags", ",".join(tags)])
 
+    # Windows npm bins are .cmd shims; subprocess needs cmd /c to run them
     if platform.system() == "Windows":
         cmd = ["cmd", "/c", *cmd]
 
     result = subprocess.run(cmd, capture_output=True, text=True)
+
     if result.returncode != 0:
         err = (result.stderr or result.stdout or "unknown error").strip()
         raise RuntimeError(f"YouTube upload failed: {err}")
