@@ -7,6 +7,7 @@ and a standalone local web server that re-renders clips using local ffmpeg
 from __future__ import annotations
 
 import argparse
+import copy
 import html
 import json
 import mimetypes
@@ -14,6 +15,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -260,12 +262,18 @@ def _load_meta(out_dir: Path, clip: dict | None = None, file: str = "") -> dict:
 
 def _load_full_words(out_dir: Path, clip: dict) -> list[dict]:
     """Load the full video transcript words if available; else fall back to clip words."""
+    start = _safe_float(clip.get("start"), 0.0)
+    end = _safe_float(clip.get("end"), 0.0)
     f = clip.get("file")
     if f:
         detail = _load_clip_detail(out_dir, f)
         words = _words_from_obj(detail)
         if words:
-            return words
+            # Reject words that are clearly out of range (e.g. 0-based or double-offset)
+            if start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words):
+                pass
+            else:
+                return words
 
     for name in ("transcript.json", "words.json", "asr.json", "meta.json", "info.json"):
         p = out_dir / name
@@ -277,9 +285,14 @@ def _load_full_words(out_dir: Path, clip: dict) -> list[dict]:
             continue
         words = _words_from_obj(data)
         if words:
+            if start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words):
+                continue
             return words
 
-    return _words_from_obj(clip.get("words") or [])
+    words = _words_from_obj(clip.get("words") or [])
+    if words and start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words):
+        return []
+    return words
 
 
 def _probe_video_info(video: Path) -> tuple[int, int, float]:
@@ -374,6 +387,9 @@ def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: floa
     """Update index.json and clip_XX.json with new timestamps/words/lang."""
     transcript = " ".join(w["w"] for w in new_words).strip() if new_words else None
 
+    # Validate words overlap the clip window before saving
+    valid_words = [w for w in new_words if w["e"] > new_start - 0.5 and w["s"] < new_end + 0.5]
+
     idx_path = out_dir / "index.json"
     if idx_path.exists():
         clips_list = json.loads(idx_path.read_text(encoding="utf-8"))
@@ -381,8 +397,8 @@ def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: floa
             if c.get("file") == file:
                 c["start"] = round(new_start, 2)
                 c["end"] = round(new_end, 2)
-                if new_words:
-                    c["words"] = new_words
+                if valid_words:
+                    c["words"] = valid_words
                     c["transcript"] = transcript
                 if lang:
                     c["lang"] = lang
@@ -399,8 +415,8 @@ def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: floa
             if isinstance(detail, dict):
                 detail["start"] = round(new_start, 2)
                 detail["end"] = round(new_end, 2)
-                if new_words:
-                    detail["words"] = new_words
+                if valid_words:
+                    detail["words"] = valid_words
                     detail["transcript"] = transcript
                 if lang:
                     detail["lang"] = lang
@@ -422,7 +438,8 @@ def _extract_pcm_f32(video: Path, start: float, dur: float) -> "np.ndarray | Non
             ]
         )
         return np.frombuffer(raw, dtype=np.float32).copy()
-    except Exception:
+    except Exception as e:
+        print(f"[dashboard] ffmpeg audio extract failed: {e}", file=sys.stderr)
         return None
 
 
@@ -439,21 +456,44 @@ def _transcribe_segment(cfg: dict, video: Path, start: float, end: float,
     if pcm is None or len(pcm) == 0:
         return []
 
-    words = analyze.transcribe_window(
-        pcm, 0.0, float(len(pcm)) / 16000.0,
-        cfg.get("whisper_model", "mlx-community/whisper-large-v3-turbo"),
-        whisper_lang,
-    )
+    model = cfg.get("whisper_model") or "mlx-community/whisper-large-v3-turbo"
+    try:
+        words = analyze.transcribe_window(
+            pcm, 0.0, float(len(pcm)) / 16000.0,
+            model,
+            whisper_lang,
+        )
+    except Exception as e:
+        print(f"[dashboard] transcribe failed ({model}, lang={whisper_lang}): {e}", file=sys.stderr)
+        return []
+
     out = []
+    if not words:
+        return out
+
+    # Detect whether timestamps look already absolute or relative to pcm start
+    first_s = None
+    for w in words:
+        nw = _normalize_word(w)
+        if nw:
+            first_s = nw["s"]
+            break
+
+    already_abs = False
+    if first_s is not None and start > 10:
+        if abs(first_s - start) < abs(first_s):
+            already_abs = True
+
+    offset = 0.0 if already_abs else seg_start
+
     for w in words or []:
         nw = _normalize_word(w)
         if nw:
-            # convert segment-relative timestamps back to source video time
-            nw["s"] = round(nw["s"] + seg_start, 3)
-            nw["e"] = round(nw["e"] + seg_start, 3)
+            nw["s"] = round(nw["s"] + offset, 3)
+            nw["e"] = round(nw["e"] + offset, 3)
             out.append(nw)
     out.sort(key=lambda x: x["s"])
-    return [w for w in out if w["e"] > start and w["s"] < end]
+    return [w for w in out if w["e"] > start - 0.2 and w["s"] < end + 0.2]
 
 
 def _google_translate_text(text: str, target_lang: str, timeout: float = 8.0) -> str | None:
@@ -561,7 +601,6 @@ def _prepare_words_for_language(
         base = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
         if base:
             return base, "en"
-        # Fallback: translate existing words to English
         fallback = [w for w in existing_words if new_start <= w["s"] < new_end]
         if fallback:
             return _translate_words(fallback, "en"), "en"
@@ -570,7 +609,6 @@ def _prepare_words_for_language(
     # Non-English target language: transcribe spoken language first, then translate captions
     spoken = _transcribe_segment(cfg, source_video, new_start, new_end, None)
     if spoken:
-        # If spoken words already look target lang? still translate (safe)
         translated = _translate_words(spoken, lang)
         if translated:
             return translated, lang
@@ -679,11 +717,23 @@ def trim_clip(
     work_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir_p / file
 
-    # Prevent render.py from re-transliterating Hindi when we already prepared words
+    # Build a safe render config: keep real config, force captions enabled,
+    # and avoid hinglish transliteration since we already prepared the words.
     render_cfg = dict(cfg)
-    render_cfg["captions"] = {**cfg.get("captions", {}), "lang": "original"}
+    cap = dict(cfg.get("captions") or {})
+    cap["enabled"] = True
+    cap.setdefault("words_per_chunk", 5)
+    cap.setdefault("size", 88)
+    cap.setdefault("y", 1480)
+    cap.setdefault("color", (255, 255, 255, 255))
+    cap.setdefault("highlight", (200, 255, 46, 255))
+    cap["lang"] = "original"
+    render_cfg["captions"] = cap
+    render_cfg.setdefault("style", "genz")
+    render_cfg.setdefault("header", True)
+    render_cfg.setdefault("layout", "blur")
+    render_cfg.setdefault("hook", {"zoom": 1.15, "boom": True, "text": True})
 
-    # Call existing render() signature (no start_override/end_override kwargs)
     render_mod.render(
         clip=updated_clip,
         src_info={"width": width, "height": height, "duration": dur},
@@ -901,33 +951,74 @@ def _load_cfg_and_con():
     cfg = None
     try:
         from . import config as cfgmod
-        for name in ("load", "load_config", "get_config"):
-            if hasattr(cfgmod, name):
-                cfg = getattr(cfgmod, name)()
-                break
+
+        # 1) Try common loader functions
+        for fn in ("load", "load_config", "get_config", "get", "current", "config"):
+            f = getattr(cfgmod, fn, None)
+            if callable(f):
+                try:
+                    val = f()
+                    if isinstance(val, dict):
+                        cfg = val
+                        break
+                except Exception:
+                    pass
+
+        # 2) Try common module-level config dicts
         if cfg is None:
-            for attr in ("CONFIG", "DEFAULT_CONFIG", "DEFAULTS"):
-                if hasattr(cfgmod, attr):
-                    cfg = getattr(cfgmod, attr)
+            for attr in ("CFG", "CONFIG", "DEFAULTS", "DEFAULT", "BASE", "BASE_CONFIG", "SETTINGS"):
+                val = getattr(cfgmod, attr, None)
+                if isinstance(val, dict):
+                    cfg = val
                     break
     except Exception:
         pass
 
+    # 3) Try JSON files if module config wasn't found
     if cfg is None:
-        for p in (Path("config.json"), Path("clipcutter.json")):
+        candidates = [
+            Path("config.json"),
+            Path("clipcutter.json"),
+            Path.home() / ".clipcutter" / "config.json",
+            Path.home() / ".clipcutter.json",
+            Path.home() / ".config" / "clipcutter" / "config.json",
+        ]
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / "clipcutter" / "config.json")
+        for p in candidates:
             if p.exists():
                 try:
-                    cfg = json.loads(p.read_text(encoding="utf-8"))
-                    break
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        cfg = data
+                        break
                 except Exception:
                     pass
 
+    # 4) Final fallback with full defaults so render() never loses captions
     if cfg is None:
         cfg = {
             "output_dir": str(Path("output").resolve()),
+            "whisper_model": "mlx-community/whisper-large-v3-turbo",
+            "language": None,
+            "style": "genz",
+            "header": True,
+            "layout": "blur",
             "video": {"width": 1080, "height": 1920, "fps": 30, "bitrate": "6M"},
+            "captions": {
+                "enabled": True,
+                "words_per_chunk": 5,
+                "size": 88,
+                "y": 1480,
+                "color": (255, 255, 255, 255),
+                "highlight": (200, 255, 46, 255),
+                "lang": "auto",
+            },
+            "hook": {"zoom": 1.15, "boom": True, "text": True},
         }
 
+    cfg = copy.deepcopy(cfg)
     out_root = Path(cfg.get("output_dir", "output")).resolve()
     cfg["output_dir"] = str(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
