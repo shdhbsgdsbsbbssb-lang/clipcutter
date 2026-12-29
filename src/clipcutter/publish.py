@@ -35,18 +35,22 @@ def publish_youtube(
     privacy: str = "unlisted",
     category_id: str = "22",
 ) -> dict:
-    """Upload one video to YouTube via youtube-uploader-extra (browser automation)."""
+    """Upload via youtube-uploader-extra, then finish publishing in background."""
     import platform
     import subprocess
+    import sys
+
+    profile = r"C:\Users\kaisc\yt-auto"
 
     cmd = [
         "youtube-uploader-extra",
         "upload",
+        "--profile", profile,
         "--video", str(video_path),
         "--title", title[:100],
         "--description", description[:5000],
         "--visibility", privacy,
-        "--timeout", "300000",          # wait up to 5 min for the video link
+        "--timeout", "90000",
     ]
     if tags:
         cmd.extend(["--tags", ",".join(tags)])
@@ -55,17 +59,32 @@ def publish_youtube(
         cmd = ["cmd", "/c", *cmd]
 
     result = subprocess.run(cmd, capture_output=True, text=True)
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
 
-    if result.returncode != 0:
-        err = (result.stderr or result.stdout or "unknown error").strip()
-        raise RuntimeError(f"YouTube upload failed: {err}")
+    if result.returncode == 0:
+        url = (result.stdout or "").strip().splitlines()[-1] if result.stdout else ""
+        if url.startswith("http"):
+            video_id = url.rsplit("=", 1)[-1] if "watch?v=" in url else url.rsplit("/", 1)[-1]
+            return {"platform": "youtube", "id": video_id, "url": url}
 
-    url = (result.stdout or "").strip().splitlines()[-1] if result.stdout else ""
-    if not url.startswith("http"):
-        raise RuntimeError(f"Upload succeeded but no URL returned. Output: {result.stdout!r}")
+    if "Timed out waiting for the video link" in combined and "uploading: 100%" in combined:
+        # Draft saved; spawn background finisher to publish once checks complete.
+        try:
+            subprocess.Popen(
+                [
+                    sys.executable, "-m", "clipcutter.draft_finisher",
+                    "--title", title[:80],
+                    "--privacy", privacy,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+        return {"platform": "youtube", "id": "pending", "url": "pending", "status": "queued_draft"}
 
-    video_id = url.rsplit("=", 1)[-1] if "watch?v=" in url else url.rsplit("/", 1)[-1]
-    return {"platform": "youtube", "id": video_id, "url": url}
+    err = (result.stderr or result.stdout or "unknown error").strip()
+    raise RuntimeError(f"YouTube upload failed: {err}")
 def publish_creator_publish(
     platform: str,
     video_path: Path,
