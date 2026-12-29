@@ -35,34 +35,33 @@ def publish_youtube(
     privacy: str = "unlisted",
     category_id: str = "22",
 ) -> dict:
-    """Upload one video to YouTube. Returns {"platform","id","url"}."""
-    from googleapiclient.http import MediaFileUpload
+    """Upload one video to YouTube via youtube-uploader-extra (browser automation)."""
+    import subprocess
 
-    client_secret = os.environ.get("YOUTUBE_CLIENT_SECRET", "youtube_client.json")
-    token_file = os.environ.get("YOUTUBE_TOKEN_FILE", "youtube_token.json")
-    youtube = _youtube_service(client_secret, token_file)
+    cmd = [
+        "youtube-uploader-extra",
+        "upload",
+        "--profile", "chrome",          # borrow existing Chrome login
+        "--video", str(video_path),
+        "--title", title[:100],
+        "--description", description[:5000],
+        "--visibility", privacy,        # unlisted / private / public
+    ]
+    if tags:
+        cmd.extend(["--tags", ",".join(tags)])
 
-    body = {
-        "snippet": {
-            "title": title[:100],
-            "description": description[:5000],
-            "tags": tags or [],
-            "categoryId": category_id,
-        },
-        "status": {"privacyStatus": privacy},
-    }
-    media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True)
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    result = subprocess.run(cmd, capture_output=True, text=True)
 
-    response = None
-    while response is None:
-        status, response = request.next_chunk()
-        if status:
-            print(f"[publish] YouTube {int(status.progress() * 100)}%", flush=True)
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or "unknown error").strip()
+        raise RuntimeError(f"YouTube upload failed: {err}")
 
-    vid = response.get("id")
-    return {"platform": "youtube", "id": vid, "url": f"https://www.youtube.com/watch?v={vid}"}
+    url = (result.stdout or "").strip().splitlines()[-1] if result.stdout else ""
+    if not url.startswith("http"):
+        raise RuntimeError(f"Upload succeeded but no URL returned. Output: {result.stdout!r}")
 
+    video_id = url.rsplit("=", 1)[-1] if "watch?v=" in url else url.rsplit("/", 1)[-1]
+    return {"platform": "youtube", "id": video_id, "url": url}
 
 def publish_creator_publish(
     platform: str,
