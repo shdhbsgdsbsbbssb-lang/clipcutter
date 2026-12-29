@@ -39,10 +39,12 @@ def publish_youtube(
     import platform
     import subprocess
 
+    chrome_user_data = r"C:\Users\kaisc\AppData\Local\Google\Chrome\User Data"
+
     cmd = [
         "youtube-uploader-extra",
         "upload",
-        "--profile", "chrome",
+        "--profile", chrome_user_data,
         "--video", str(video_path),
         "--title", title[:100],
         "--description", description[:5000],
@@ -51,12 +53,10 @@ def publish_youtube(
     if tags:
         cmd.extend(["--tags", ",".join(tags)])
 
-    # Windows: npm global bins are .cmd shims, subprocess needs cmd /c to resolve them
     if platform.system() == "Windows":
         cmd = ["cmd", "/c", *cmd]
 
     result = subprocess.run(cmd, capture_output=True, text=True)
-
     if result.returncode != 0:
         err = (result.stderr or result.stdout or "unknown error").strip()
         raise RuntimeError(f"YouTube upload failed: {err}")
