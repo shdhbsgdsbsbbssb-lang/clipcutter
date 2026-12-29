@@ -1,8 +1,10 @@
 """Turn raw signals into a per-second "virality" score, pick moments, snap to sentences."""
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
+from typing import Any, Optional
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -156,8 +158,165 @@ def _nearest(options: list[float], target: float, lo: float, hi: float) -> float
     return min(ok, key=lambda o: abs(o - target)) if ok else None
 
 
-def shape(m: Moment, words: list[dict], min_len: float, max_len: float, duration: float) -> None:
-    """Pick start/end around the peak, snapped to sentence boundaries."""
+# --------------------------------------------------------------------------- #
+# AI-driven boundary refinement
+# --------------------------------------------------------------------------- #
+
+def _transcript_text_between(words: list[dict], start: float, end: float) -> str:
+    """Join transcript words whose start time falls in [start, end)."""
+    return " ".join(w["w"] for w in words if start <= w["s"] < end).strip()
+
+
+def _parse_start_end(raw: str) -> tuple[float, float]:
+    """Extract {"start": <num>, "end": <num>} from an LLM response."""
+    if not raw:
+        raise ValueError("empty AI response")
+    cleaned = re.sub(r"```(?:json)?\s*|\s*```", "", raw).strip()
+    candidates_json = [cleaned]
+    m = re.search(r"\{[^{}]*\}", cleaned, flags=re.DOTALL)
+    if m:
+        candidates_json.append(m.group(0))
+    for cand in candidates_json:
+        try:
+            data = json.loads(cand)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict) and "start" in data and "end" in data:
+            try:
+                return float(data["start"]), float(data["end"])
+            except (TypeError, ValueError):
+                continue
+    raise ValueError(f"could not parse start/end from response: {raw!r}")
+
+
+def _snap_start(words: list[dict], target: float) -> float:
+    """Nearest word *start* time to target."""
+    if not words:
+        return target
+    return min((w["s"] for w in words), key=lambda x: abs(x - target))
+
+
+def _snap_end(words: list[dict], target: float) -> float:
+    """Nearest word *end* time to target."""
+    if not words:
+        return target
+    return min((w["e"] for w in words), key=lambda x: abs(x - target))
+
+
+def refine_clip_boundaries(
+    peak_start: float,
+    peak_end: float,
+    words: list[dict],
+    ai_client: Any,
+    duration: float,
+    extra_before: float = 10.0,
+    extra_after: float = 20.0,
+) -> tuple[float, float]:
+    """Ask an LLM to pick start/end timestamps that maximize engagement.
+
+    The AI sees a wider transcript window [peak_start - extra_before,
+    peak_end + extra_after]. Forward reach is deliberately larger than
+    backward reach because the original snap-to-sentence logic tended to cut
+    clips before their payoff.
+    """
+    window_start = max(0.0, peak_start - extra_before)
+    window_end = min(duration, peak_end + extra_after)
+
+    context = _transcript_text_between(words, window_start, window_end)
+    if not context:
+        raise ValueError("no transcript text in context window")
+
+    prompt = (
+        "You are editing a short-form vertical clip from a longer source video.\n\n"
+        f"A moment detector flagged the segment roughly from {peak_start:.2f}s to "
+        f"{peak_end:.2f}s as engaging. Below is the transcript covering a wider "
+        f"window from {window_start:.2f}s to {window_end:.2f}s.\n\n"
+        "TRANSCRIPT:\n"
+        f"\"\"\"{context}\"\"\"\n\n"
+        "Choose the best start and end timestamps (in seconds, relative to the "
+        "original video) for a short, viral clip. Priorities:\n"
+        "  1. Start where the hook is strong but the viewer still has enough context.\n"
+        "  2. End at the point of maximum payoff (punchline, reaction, conclusion) — "
+        "     NOT merely at the next sentence break.\n"
+        "  3. Keep the clip self-contained.\n"
+        f"  4. Stay within [{window_start:.2f}, {window_end:.2f}].\n\n"
+        "Respond with ONLY a JSON object, no prose:\n"
+        '{"start": <seconds>, "end": <seconds>}'
+    )
+
+    raw = ai_client.query(prompt)
+    start, end = _parse_start_end(raw)
+
+    start = max(window_start, min(start, window_end))
+    end = max(window_start, min(end, window_end))
+    if end <= start:
+        raise ValueError(f"invalid refined range: {start} -> {end}")
+    return start, end
+
+
+def shape(
+    m: Moment,
+    words: list[dict],
+    min_len: float,
+    max_len: float,
+    duration: float,
+    ai_client: Optional[Any] = None,
+    extra_before: float = 10.0,
+    extra_after: float = 20.0,
+) -> None:
+    """Pick start/end around the peak.
+
+    When `ai_client` is provided, an LLM chooses the boundaries to maximize
+    engagement (strong hook, complete payoff) within a wider context window.
+    Otherwise (or on any AI failure), the original snap-to-sentence logic runs
+    unchanged.
+    """
+    if ai_client is not None:
+        try:
+            # Seed window around the peak — mirrors the original defaults
+            # (roughly 12s before, 6s after the peak).
+            peak_start = max(0.0, float(m.peak) - 12.0)
+            peak_end = min(duration, float(m.peak) + 6.0)
+            new_start, new_end = refine_clip_boundaries(
+                peak_start=peak_start,
+                peak_end=peak_end,
+                words=words,
+                ai_client=ai_client,
+                duration=duration,
+                extra_before=extra_before,
+                extra_after=extra_after,
+            )
+
+            # Snap to nearest word boundaries so we don't cut mid-word.
+            new_start = max(0.0, _snap_start(words, new_start))
+            new_end = min(duration, _snap_end(words, new_end))
+
+            # Enforce min length: push the end to a word boundary at or past
+            # start + min_len (falling back to the exact target if none).
+            if new_end - new_start < min_len:
+                target_end = min(duration, new_start + min_len)
+                valid_ends = [w["e"] for w in words if target_end <= w["e"] <= duration]
+                new_end = min(valid_ends) if valid_ends else target_end
+
+            # Enforce max length: pull the end back to a word boundary at or
+            # before start + max_len (falling back to the exact target).
+            if new_end - new_start > max_len:
+                target_end = new_start + max_len
+                valid_ends = [w["e"] for w in words if w["e"] <= target_end]
+                new_end = max(valid_ends) if valid_ends else target_end
+
+            if new_end <= new_start:
+                raise ValueError("empty clip after snapping")
+
+            m.start = max(0.0, round(new_start, 2))
+            m.end = min(duration, round(new_end, 2))
+            m.words = [w for w in words if m.start <= w["s"] < m.end]
+            return
+        except Exception:
+            # Any AI / network / parse failure falls through to the original logic.
+            pass
+
+    # --- Original sentence-snapping logic (unchanged) ---
     p = m.peak
     starts, ends = _boundaries(words)
     start = _nearest(starts, p - 12, p - (max_len - 4), p - 3)
