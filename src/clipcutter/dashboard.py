@@ -700,8 +700,15 @@ def _looks_like_lang(words: list[dict], lang: str) -> bool:
     if not words:
         return False
     sample = " ".join(w["w"] for w in words[:20]).lower()
-    if lang == "en":
-        return any(k in sample for k in (" the ", " and ", " you ", " what ", " this ", " that ", " is ", " to ", " of ", " my ", " it "))
+        if lang == "en":
+            tr = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
+            if tr:
+                return tr, "en"
+            if base and _looks_like_lang(base, "en"):
+                return base, "en"
+            if base:
+                return _translate_words(base, "en"), "en"
+            return [], "en"
     if lang == "de":
         return any(k in sample for k in (" der ", " die ", " das ", " und ", " ich ", " nicht ", " ist ", " ein ", " mit ", " zu "))
     return False
