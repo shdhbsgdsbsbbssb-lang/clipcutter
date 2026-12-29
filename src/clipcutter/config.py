@@ -16,7 +16,7 @@ DEFAULTS: dict = {
     "facecam": None,            # for split layout: [x, y, w, h] as fractions of the frame
     "chat_delay": 5,            # chat reacts a few seconds after the moment
     "weights": {"chat": 0.40, "audio": 0.25, "speech": 0.20, "visual": 0.15},
-    "whisper_model": "mlx-community/whisper-large-v3-turbo",
+    "whisper_model": "medium.en",
     "language": None,           # None = auto-detect
     "llm": {
         "provider": "auto",     # auto | claude | openai | ollama | templates
