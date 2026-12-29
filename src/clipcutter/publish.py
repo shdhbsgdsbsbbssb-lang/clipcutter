@@ -35,7 +35,7 @@ def publish_youtube(
     privacy: str = "unlisted",
     category_id: str = "22",
 ) -> dict:
-    """Upload one video to YouTube via youtube-uploader-extra (saved browser session)."""
+    """Upload one video to YouTube via youtube-uploader-extra (browser automation)."""
     import platform
     import subprocess
 
@@ -46,11 +46,11 @@ def publish_youtube(
         "--title", title[:100],
         "--description", description[:5000],
         "--visibility", privacy,
+        "--timeout", "300000",          # wait up to 5 min for the video link
     ]
     if tags:
         cmd.extend(["--tags", ",".join(tags)])
 
-    # Windows npm bins are .cmd shims; subprocess needs cmd /c to run them
     if platform.system() == "Windows":
         cmd = ["cmd", "/c", *cmd]
 
