@@ -261,7 +261,6 @@ def _parse_json3(path: Path, win_start: float, win_end: float) -> list[dict]:
         if not isinstance(segs, list) or not segs:
             continue
 
-        # Check if segs have per-word tOffsetMs
         has_offsets = any(isinstance(sg, dict) and sg.get("tOffsetMs") is not None for sg in segs)
         if has_offsets and len(segs) > 1:
             for i, sg in enumerate(segs):
@@ -334,7 +333,6 @@ def _load_json3_words(cfg: dict, out_dir: Path, start: float, end: float) -> lis
     if not matches:
         return []
 
-    # Prefer original/English files, but parse the first with words
     matches.sort(key=lambda p: (0 if ("orig" in p.name.lower() or ".en" in p.name.lower()) else 1))
     for p in matches:
         words = _parse_json3(p, start, end)
@@ -581,7 +579,6 @@ def _transcribe_segment(cfg: dict, video: Path, start: float, end: float,
                 try_model,
                 whisper_lang,
             )
-            # Reject tiny/hallucinated results on long audio (e.g. 2 words for 26s)
             if words and (len(words) >= 3 or dur < 5.0):
                 break
             words = []
@@ -699,16 +696,9 @@ def _translate_words(words: list[dict], target_lang: str) -> list[dict]:
 def _looks_like_lang(words: list[dict], lang: str) -> bool:
     if not words:
         return False
-    sample = " ".join(w["w"] for w in words[:20]).lower()
-        if lang == "en":
-            tr = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
-            if tr:
-                return tr, "en"
-            if base and _looks_like_lang(base, "en"):
-                return base, "en"
-            if base:
-                return _translate_words(base, "en"), "en"
-            return [], "en"
+    sample = " " + " ".join(w["w"] for w in words[:20]).lower() + " "
+    if lang == "en":
+        return any(k in sample for k in (" the ", " and ", " you ", " what ", " this ", " that ", " is ", " to ", " of ", " my ", " it "))
     if lang == "de":
         return any(k in sample for k in (" der ", " die ", " das ", " und ", " ich ", " nicht ", " ist ", " ein ", " mit ", " zu "))
     return False
@@ -747,6 +737,10 @@ def _prepare_words_for_language(
         return [{**w, "w": translit.hinglish(w["w"])} for w in tr], "hinglish"
 
     if lang == "en":
+        # Try Whisper on audio first for better accuracy; fall back to existing words if audio is unavailable
+        tr = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
+        if tr:
+            return tr, "en"
         if base and _looks_like_lang(base, "en"):
             return base, "en"
         if base:
@@ -754,9 +748,6 @@ def _prepare_words_for_language(
             if translated:
                 return translated, "en"
             return base, "en"
-        tr = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
-        if tr:
-            return tr, "en"
         return [], "en"
 
     # Other target languages: translate existing words directly (preserves all words)
