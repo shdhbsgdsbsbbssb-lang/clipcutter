@@ -10,6 +10,7 @@ import html
 import json
 import mimetypes
 import os
+import re
 import sqlite3
 import subprocess
 import threading
@@ -145,7 +146,13 @@ def _safe_float(x, default: float = 0.0) -> float:
         return default
 
 
+def _norm_slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(text).lower())
+
+
 def _normalize_word(w: dict) -> dict | None:
+    if not isinstance(w, dict):
+        return None
     s = w.get("s", w.get("start"))
     e = w.get("e", w.get("end"))
     txt = w.get("w", w.get("word", w.get("text", "")))
@@ -154,68 +161,126 @@ def _normalize_word(w: dict) -> dict | None:
     return {"s": float(s), "e": float(e), "w": str(txt)}
 
 
-def _load_full_words(out_dir: Path, clip: dict) -> list[dict]:
-    """Load the full video transcript words if available; else fall back to clip words."""
-    for name in ("transcript.json", "words.json", "asr.json", "meta.json", "info.json"):
-        p = out_dir / name
-        if not p.exists():
-            continue
-        try:
-            data = json.loads(p.read_text())
-        except Exception:
-            continue
-        candidates = []
-        if isinstance(data, list):
-            candidates = data
-        elif isinstance(data, dict):
-            for key in ("words", "transcript", "segments"):
-                if isinstance(data.get(key), list):
-                    candidates = data[key]
-                    break
-            if not candidates and isinstance(data.get("transcript"), dict):
-                t = data["transcript"]
-                if isinstance(t.get("words"), list):
-                    candidates = t["words"]
-                elif isinstance(t.get("segments"), list):
-                    candidates = t["segments"]
-        words = []
-        for item in candidates:
-            if not isinstance(item, dict):
-                continue
-            nw = _normalize_word(item)
-            if nw:
-                words.append(nw)
-        if words:
-            words.sort(key=lambda x: x["s"])
-            return words
+def _words_from_obj(obj) -> list[dict]:
+    if isinstance(obj, list):
+        items = obj
+    elif isinstance(obj, dict):
+        items = None
+        for key in ("words", "transcript", "segments"):
+            if isinstance(obj.get(key), list):
+                items = obj[key]
+                break
+        if items is None and isinstance(obj.get("transcript"), dict):
+            t = obj["transcript"]
+            if isinstance(t.get("words"), list):
+                items = t["words"]
+            elif isinstance(t.get("segments"), list):
+                items = t["segments"]
+        if items is None:
+            items = []
+    else:
+        items = []
 
-    fallback = []
-    for item in clip.get("words") or []:
+    out = []
+    for item in items:
         if isinstance(item, dict):
             nw = _normalize_word(item)
             if nw:
-                fallback.append(nw)
-    fallback.sort(key=lambda x: x["s"])
-    return fallback
+                out.append(nw)
+    out.sort(key=lambda x: x["s"])
+    return out
 
 
-def _load_meta(out_dir: Path) -> dict:
+def _load_clip_detail(out_dir: Path, file: str) -> dict:
+    """Load clip_XX.json next to clip_XX.mp4 if present."""
+    stem = Path(file).stem
+    for name in (f"{stem}.json", f"{file}.json"):
+        p = out_dir / name
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    return {}
+
+
+def _load_meta(out_dir: Path, clip: dict | None = None, file: str = "") -> dict:
+    meta: dict = {}
     for name in ("meta.json", "info.json", "source.json"):
         p = out_dir / name
         if not p.exists():
             continue
         try:
-            data = json.loads(p.read_text())
+            data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return data
+                meta.update(data)
         except Exception:
             pass
-    return {}
+    if file:
+        detail = _load_clip_detail(out_dir, file)
+        if detail:
+            # keep existing meta keys, fill missing from clip detail
+            for k, v in detail.items():
+                meta.setdefault(k, v)
+    if clip:
+        for k in ("duration", "source", "source_path", "video_path", "width", "height", "video_width", "video_height"):
+            if k in clip and k not in meta:
+                meta[k] = clip[k]
+    return meta
 
 
-def _find_source_video(cfg: dict, v: sqlite3.Row, out_dir: Path, meta: dict) -> Path:
+def _load_full_words(out_dir: Path, clip: dict) -> list[dict]:
+    """Load the full video transcript words if available; else fall back to clip words."""
+    # 1) Check clip_XX.json first
+    f = clip.get("file")
+    if f:
+        detail = _load_clip_detail(out_dir, f)
+        words = _words_from_obj(detail)
+        if words:
+            return words
+
+    # 2) Check common transcript files
+    for name in ("transcript.json", "words.json", "asr.json", "meta.json", "info.json"):
+        p = out_dir / name
+        if not p.exists():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        words = _words_from_obj(data)
+        if words:
+            return words
+
+    # 3) Fallback: words stored directly on the index.json entry
+    return _words_from_obj(clip.get("words") or [])
+
+
+def _probe_video_info(video: Path) -> tuple[int, int, float]:
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height:format=duration",
+                "-of", "json", str(video),
+            ],
+            text=True,
+        )
+        data = json.loads(out)
+        streams = data.get("streams") or []
+        w = int(streams[0].get("width", 1080)) if streams else 1080
+        h = int(streams[0].get("height", 1920)) if streams else 1920
+        dur = _safe_float((data.get("format") or {}).get("duration"), 0.0)
+        return w, h, dur
+    except Exception:
+        return 1080, 1920, 0.0
+
+
+def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
     """Locate the original source video used to render this clip."""
-    # 1) Explicit path in clip/video metadata
+    # 1) Explicit path in metadata
     for key in ("source_path", "video_path", "local_file", "source", "video", "input"):
         val = meta.get(key)
         if val and Path(val).exists():
@@ -227,43 +292,37 @@ def _find_source_video(cfg: dict, v: sqlite3.Row, out_dir: Path, meta: dict) -> 
         if p.exists() and p.stat().st_size > 0:
             return p.resolve()
 
-    # 3) Check config cache/work dirs for files matching video id/title
-    url = ""
-    try:
-        url = str(v["url"] or "")
-    except Exception:
-        pass
-    stem_hints = []
-    if url:
-        u = url.split("?")[0].rstrip("/")
-        stem_hints.append(u.split("/")[-1])
-    try:
-        t = str(v["title"] or "")
-        if t:
-            stem_hints.append(t)
-    except Exception:
-        pass
-
-    for cfg_key in ("cache_dir", "work_dir", "tmp_dir", "download_dir", "data_dir"):
-        base = cfg.get(cfg_key)
-        if not base:
+    # 3) Search repo .work/downloads by matching normalized slug
+    out_root = Path(cfg.get("output_dir", "output")).resolve()
+    repo_root = out_root.parent
+    downloads_dirs = [
+        repo_root / ".work" / "downloads",
+        Path(cfg.get("cache_dir", "")) if cfg.get("cache_dir") else None,
+        Path(cfg.get("work_dir", "")) if cfg.get("work_dir") else None,
+        out_root / ".work" / "downloads",
+    ]
+    target_slug = _norm_slug(out_dir.name)
+    for base in downloads_dirs:
+        if not base or not base.exists():
             continue
-        base_p = Path(base)
-        if not base_p.exists():
-            continue
-        for hint in stem_hints:
-            if not hint:
-                continue
-            for p in base_p.glob(f"{hint}*"):
-                if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".mov", ".webm", ".m4v"):
-                    return p.resolve()
+        video_files = [
+            p for p in base.iterdir()
+            if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".mov", ".webm", ".m4v")
+        ]
+        # exact/contains normalized slug match
+        matches = [p for p in video_files if target_slug and target_slug in _norm_slug(p.stem)]
+        if not matches:
+            # fallback: match tail id part after "youtube_"
+            tail = target_slug.split("youtube_", 1)[-1] if "youtube_" in target_slug else target_slug
+            matches = [p for p in video_files if tail and tail in _norm_slug(p.stem)]
+        if matches:
+            matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return matches[0].resolve()
 
-    # 4) Any mp4 in out_dir that isn't a rendered clip (fallback)
+    # 4) Fallback: any mp4 in out_dir that isn't a clip
     for p in out_dir.glob("*.mp4"):
-        if p.name not in ("source.mp4", "video.mp4"):
-            # prefer files named like original/source
-            if "clip" not in p.name.lower():
-                return p.resolve()
+        if "clip_" not in p.name.lower() and p.name.lower() not in ("source.mp4", "video.mp4"):
+            return p.resolve()
 
     raise FileNotFoundError(
         f"Could not locate source video for {out_dir}. "
@@ -271,27 +330,35 @@ def _find_source_video(cfg: dict, v: sqlite3.Row, out_dir: Path, meta: dict) -> 
     )
 
 
-def _probe_video_size(video: Path, cfg: dict, meta: dict) -> tuple[int, int]:
-    for wk, hk in (("width", "height"), ("video_width", "video_height")):
-        if meta.get(wk) and meta.get(hk):
-            try:
-                return int(meta[wk]), int(meta[hk])
-            except (TypeError, ValueError):
-                pass
-    try:
-        out = subprocess.check_output(
-            [
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0",
-                str(video),
-            ],
-            text=True,
-        ).strip()
-        w_str, h_str = out.split("x", 1)
-        return int(w_str), int(h_str)
-    except Exception:
-        vc = cfg.get("video") or {}
-        return int(vc.get("width", 1080)), int(vc.get("height", 1920))
+def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: float, new_words: list[dict]) -> None:
+    """Update index.json and clip_XX.json with new timestamps/words."""
+    idx_path = out_dir / "index.json"
+    if idx_path.exists():
+        clips_list = json.loads(idx_path.read_text(encoding="utf-8"))
+        for c in clips_list:
+            if c.get("file") == file:
+                c["start"] = round(new_start, 2)
+                c["end"] = round(new_end, 2)
+                if new_words:
+                    c["words"] = new_words
+                break
+        tmp = idx_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(clips_list, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(idx_path)
+
+    stem = Path(file).stem
+    detail_path = out_dir / f"{stem}.json"
+    if detail_path.exists():
+        try:
+            detail = json.loads(detail_path.read_text(encoding="utf-8"))
+            if isinstance(detail, dict):
+                detail["start"] = round(new_start, 2)
+                detail["end"] = round(new_end, 2)
+                if new_words:
+                    detail["words"] = new_words
+                detail_path.write_text(json.dumps(detail, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
 
 
 def trim_clip(
@@ -309,29 +376,40 @@ def trim_clip(
     if not idx_path.exists():
         raise FileNotFoundError(f"index.json not found in {out_dir_p}")
 
-    # Locate video row
-    row = con.execute("SELECT * FROM videos WHERE out_dir = ?", (str(out_dir),)).fetchone()
-    if row is None:
-        # Try matching resolved path
-        for r in con.execute("SELECT * FROM videos WHERE out_dir IS NOT NULL"):
-            try:
-                if Path(r["out_dir"]).resolve() == out_dir_p:
-                    row = r
-                    break
-            except Exception:
-                continue
-    if row is None:
-        raise ValueError(f"No video row in database for out_dir={out_dir}")
-
-    clips_list = json.loads(idx_path.read_text())
+    clips_list = json.loads(idx_path.read_text(encoding="utf-8"))
     clip = next((c for c in clips_list if c.get("file") == file), None)
     if clip is None:
         raise ValueError(f"Clip file '{file}' not found in index.json")
 
-    dur = _safe_float(row["duration"] if "duration" in row.keys() else None, 0.0)
+    # Try DB row (optional)
+    row = None
+    try:
+        row = con.execute("SELECT * FROM videos WHERE out_dir = ?", (str(out_dir),)).fetchone()
+        if row is None:
+            for r in con.execute("SELECT * FROM videos WHERE out_dir IS NOT NULL"):
+                try:
+                    if Path(r["out_dir"]).resolve() == out_dir_p:
+                        row = r
+                        break
+                except Exception:
+                    continue
+    except Exception:
+        row = None
+
+    meta = _load_meta(out_dir_p, clip=clip, file=file)
+    source_video = _find_source_video(cfg, out_dir_p, meta)
+    probed_w, probed_h, probed_dur = _probe_video_info(source_video)
+
+    width = int(meta.get("width") or meta.get("video_width") or probed_w)
+    height = int(meta.get("height") or meta.get("video_height") or probed_h)
+
+    dur = 0.0
+    if row is not None and "duration" in row.keys():
+        dur = _safe_float(row["duration"], 0.0)
     if dur <= 0:
-        meta_dur = _load_meta(out_dir_p).get("duration")
-        dur = _safe_float(meta_dur, 0.0)
+        dur = _safe_float(meta.get("duration") or meta.get("video_duration") or meta.get("source_duration"), 0.0)
+    if dur <= 0:
+        dur = probed_dur
 
     new_start = max(0.0, _safe_float(new_start, _safe_float(clip.get("start"), 0.0)))
     new_end = _safe_float(new_end, _safe_float(clip.get("end"), new_start + 1.0))
@@ -340,24 +418,32 @@ def trim_clip(
     if new_end - new_start < 0.5:
         raise ValueError("Clip duration must be at least 0.5 seconds")
 
-    meta = _load_meta(out_dir_p)
-    source_video = _find_source_video(cfg, row, out_dir_p, meta)
-    width, height = _probe_video_size(source_video, cfg, meta)
-
-    # Update words for caption overlay
     all_words = _load_full_words(out_dir_p, clip)
     new_words = [w for w in all_words if new_start <= w["s"] < new_end]
 
+    detail = _load_clip_detail(out_dir_p, file)
     updated_clip = dict(clip)
+    for k, v in detail.items():
+        if k not in updated_clip or updated_clip[k] in (None, "", [], {}):
+            updated_clip[k] = v
+
     updated_clip["start"] = round(new_start, 2)
     updated_clip["end"] = round(new_end, 2)
     if new_words:
         updated_clip["words"] = new_words
-    # Ensure render.py-required fields exist
-    updated_clip.setdefault("hook_start", _safe_float(updated_clip.get("peak"), updated_clip["start"]))
-    updated_clip.setdefault("hook_dur", 0.0)
-    updated_clip.setdefault("peak", updated_clip["start"])
-    updated_clip.setdefault("hook", updated_clip.get("hook", ""))
+
+    # Ensure render.py-required fields
+    peak_val = _safe_float(updated_clip.get("peak"), 0.0)
+    if peak_val <= 0:
+        peak_val = (new_start + new_end) / 2.0
+        updated_clip["peak"] = peak_val
+    hook_start = _safe_float(updated_clip.get("hook_start"), 0.0)
+    hook_dur = _safe_float(updated_clip.get("hook_dur"), 0.0)
+    if hook_dur > 0 and hook_start <= 0:
+        hook_dur = 0.0
+    updated_clip["hook_start"] = hook_start
+    updated_clip["hook_dur"] = hook_dur
+    updated_clip.setdefault("hook", updated_clip.get("hook", "") or "")
 
     from . import render as render_mod
 
@@ -376,41 +462,102 @@ def trim_clip(
         end_override=new_end,
     )
 
-    # Persist updated timestamps + words back into index.json
-    clip["start"] = updated_clip["start"]
-    clip["end"] = updated_clip["end"]
-    if new_words:
-        clip["words"] = new_words
-    tmp = idx_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(clips_list, indent=2, ensure_ascii=False))
-    tmp.replace(idx_path)
+    _update_clip_files(out_dir_p, file, new_start, new_end, new_words)
 
-    # Rebuild static dashboard.html too
     if creators is not None:
         build(cfg, con, creators)
 
     return {"ok": True, "start": updated_clip["start"], "end": updated_clip["end"], "file": file}
 
 
+def _scan_output_clips(cfg: dict) -> list[dict]:
+    """Scan output/*/index.json so clips created by `clipcutter serve` appear automatically."""
+    out_root = Path(cfg.get("output_dir", "output")).resolve()
+    clips = []
+    seen = set()
+    if not out_root.exists():
+        return clips
+
+    for idx in sorted(out_root.glob("*/index.json")):
+        sub = idx.parent
+        if sub.name.startswith("trim_work_"):
+            continue
+        try:
+            items = json.loads(idx.read_text(encoding="utf-8"))
+            if not isinstance(items, list):
+                continue
+        except Exception:
+            continue
+
+        for c in items:
+            if not isinstance(c, dict) or not c.get("file"):
+                continue
+            file = c["file"]
+            key = (str(sub.resolve()), file)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            rel = os.path.relpath(sub / file, out_root).replace("\\", "/")
+            c_copy = dict(c)
+            c_copy["_path"] = rel
+            c_copy["_out_dir"] = str(sub.resolve())
+            c_copy.setdefault("_creator", sub.name)
+            c_copy.setdefault("_video", sub.name)
+            clips.append(c_copy)
+
+    return clips
+
+
 def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
-    out_root = Path(cfg["output_dir"])
+    out_root = Path(cfg["output_dir"]).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     page = out_root / "dashboard.html"
-    videos = con.execute("SELECT * FROM videos ORDER BY first_seen DESC").fetchall()
-    checks = {r["creator"]: r for r in con.execute("SELECT * FROM checks")}
 
+    videos = []
+    checks = {}
+    try:
+        videos = con.execute("SELECT * FROM videos ORDER BY first_seen DESC").fetchall()
+        checks = {r["creator"]: r for r in con.execute("SELECT * FROM checks")}
+    except Exception:
+        videos = []
+        checks = {}
+
+    # 1) Clips from tracker DB (if any)
     clips = []
+    seen = set()
     for v in videos:
         if v["status"] != "done" or not v["out_dir"]:
             continue
-        idx = Path(v["out_dir"]) / "index.json"
-        if idx.exists():
-            for c in json.loads(idx.read_text()):
-                c["_path"] = os.path.relpath(Path(v["out_dir"]) / c["file"], out_root)
-                c["_creator"] = v["creator"]
-                c["_video"] = v["title"]
-                c["_out_dir"] = v["out_dir"]
-                clips.append(c)
+        sub = Path(v["out_dir"])
+        idx = sub / "index.json"
+        if not idx.exists():
+            continue
+        try:
+            items = json.loads(idx.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for c in items:
+            if not isinstance(c, dict) or not c.get("file"):
+                continue
+            key = (str(sub.resolve()), c["file"])
+            if key in seen:
+                continue
+            seen.add(key)
+            c["_path"] = os.path.relpath(sub / c["file"], out_root).replace("\\", "/")
+            c["_creator"] = v["creator"]
+            c["_video"] = v["title"]
+            c["_out_dir"] = str(sub.resolve())
+            clips.append(c)
+
+    # 2) Auto-discovered clips from output/*/index.json
+    for c in _scan_output_clips(cfg):
+        key = (str(Path(c["_out_dir"]).resolve()), c["file"])
+        if key in seen:
+            continue
+        seen.add(key)
+        clips.append(c)
+
     clips.sort(key=lambda c: -(c.get("virality") or 0))
 
     n_clips = len(clips)
@@ -489,36 +636,23 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
 <h2>Creators</h2><div class="creators">{''.join(cr_html) or '<div class="empty">add one: clipcutter add &lt;channel url&gt;</div>'}</div>
 <h2>Videos</h2><table><tr><th>status</th><th>creator</th><th>video</th><th>length</th><th>clips</th><th>updated</th></tr>{''.join(rows)}</table>
 </main><script>{JS}</script></body></html>"""
-    page.write_text(body)
+    page.write_text(body, encoding="utf-8")
     return page.resolve()
 
-
-# --------------------------------------------------------------------------- #
-# Standalone local web server (no API keys)
-# --------------------------------------------------------------------------- #
 
 def _load_creators(cfg: dict) -> list[dict]:
     if isinstance(cfg.get("creators"), list):
         return cfg["creators"]
     out_root = Path(cfg.get("output_dir", "output"))
     for name in ("creators.json", "channels.json"):
-        p = out_root / name
-        if p.exists():
-            try:
-                data = json.loads(p.read_text())
-                if isinstance(data, list):
-                    return data
-            except Exception:
-                pass
-    for name in ("creators.json", "channels.json"):
-        p = Path(name)
-        if p.exists():
-            try:
-                data = json.loads(p.read_text())
-                if isinstance(data, list):
-                    return data
-            except Exception:
-                pass
+        for p in (out_root / name, Path(name)):
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, list):
+                        return data
+                except Exception:
+                    pass
     return []
 
 
@@ -542,7 +676,7 @@ def _load_cfg_and_con():
         for p in (Path("config.json"), Path("clipcutter.json")):
             if p.exists():
                 try:
-                    cfg = json.loads(p.read_text())
+                    cfg = json.loads(p.read_text(encoding="utf-8"))
                     break
                 except Exception:
                     pass
@@ -553,7 +687,8 @@ def _load_cfg_and_con():
             "video": {"width": 1080, "height": 1920, "fps": 30, "bitrate": "6M"},
         }
 
-    out_root = Path(cfg["output_dir"])
+    out_root = Path(cfg.get("output_dir", "output")).resolve()
+    cfg["output_dir"] = str(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
 
     db_candidates = []
