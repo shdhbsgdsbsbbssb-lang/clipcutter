@@ -136,10 +136,7 @@ def run(target: str, cfg: dict, chat: str | None = None, out_sub: str = "") -> t
         else:
             progress(f"Listening to moment {i} of {len(cands)}…", _span(TRANSCRIBE, (i - 1) / len(cands)))
             words = _transcribe_cached(pcm, a, b, cfg, work)
-        score.shape(
-        m, words, cfg["min_len"], cfg["max_len"], info["duration"],
-        ai_client=your_ai_client,
-        )
+        score.shape(m, words, cfg["min_len"], cfg["max_len"], info["duration"])
         m.speech = score.speech_hype(m)
         m.score = round((1 - w["speech"]) * m.base + w["speech"] * m.speech, 4)
         for k, sig in signals.items():
