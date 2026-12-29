@@ -1,7 +1,8 @@
 """A local HTML dashboard: creators, their videos, and every clip ready to post.
 
-Includes built-in manual trim (+/- buttons) and a standalone local web server
-that re-renders clips using local ffmpeg (no API keys required).
+Includes built-in manual trim (+/- buttons), per-clip subtitle language selection,
+and a standalone local web server that re-renders clips using local ffmpeg
+(no API keys required).
 """
 from __future__ import annotations
 
@@ -15,9 +16,16 @@ import sqlite3
 import subprocess
 import threading
 import time
+import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+
+try:
+    import numpy as np
+except Exception:
+    np = None
 
 CSS = """
 :root{--bg:#0b0b10;--card:#15151d;--line:#262633;--txt:#ececf1;--mut:#8b8b9a;--acc:#c8ff2e;--bad:#ff5470;--warn:#ffb020}
@@ -42,6 +50,7 @@ button:disabled{opacity:.5;cursor:wait}
 .btn-sm{background:#262633;color:var(--txt);padding:4px 7px;font-size:12px;border-radius:6px}
 .apply{background:var(--acc);color:#000;padding:6px 10px;font-size:12px;margin-top:2px}
 .num{width:70px;background:#0b0b10;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:4px 6px;font-size:12px}
+.lang{background:#0b0b10;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:4px 6px;font-size:12px;max-width:100%}
 .trim{border-top:1px solid var(--line);margin-top:6px;padding-top:8px;display:flex;flex-direction:column;gap:6px}
 .trim-row{display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:12px;color:var(--mut)}
 .status{font-size:12px;color:var(--mut)}
@@ -81,6 +90,8 @@ async function applyTrim(btn){
   const inputs = card.querySelectorAll('.num');
   const start = parseFloat(inputs[0].value);
   const end = parseFloat(inputs[1].value);
+  const langEl = card.querySelector('.lang');
+  const lang = langEl ? langEl.value : 'original';
   const outDir = card.dataset.outDir;
   const file = card.dataset.file;
 
@@ -97,7 +108,7 @@ async function applyTrim(btn){
     const res = await fetch('/api/trim', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({out_dir: outDir, file: file, start: start, end: end})
+      body: JSON.stringify({out_dir: outDir, file: file, start: start, end: end, lang: lang})
     });
     const text = await res.text();
     let data = {};
@@ -123,6 +134,23 @@ async function applyTrim(btn){
 """
 
 _TRIM_LOCK = threading.Lock()
+
+LANG_OPTIONS = [
+    ("en", "English (en)"),
+    ("original", "Original (as spoken)"),
+    ("de", "German (de)"),
+    ("es", "Spanish (es)"),
+    ("fr", "French (fr)"),
+    ("pt", "Portuguese (pt)"),
+    ("it", "Italian (it)"),
+    ("ja", "Japanese (ja)"),
+    ("ko", "Korean (ko)"),
+    ("zh", "Chinese (zh)"),
+    ("hi", "Hindi (hi)"),
+    ("hinglish", "Hinglish"),
+    ("ru", "Russian (ru)"),
+    ("ar", "Arabic (ar)"),
+]
 
 
 def _e(x) -> str:
@@ -221,11 +249,10 @@ def _load_meta(out_dir: Path, clip: dict | None = None, file: str = "") -> dict:
     if file:
         detail = _load_clip_detail(out_dir, file)
         if detail:
-            # keep existing meta keys, fill missing from clip detail
             for k, v in detail.items():
                 meta.setdefault(k, v)
     if clip:
-        for k in ("duration", "source", "source_path", "video_path", "width", "height", "video_width", "video_height"):
+        for k in ("duration", "source", "source_path", "video_path", "width", "height", "video_width", "video_height", "video"):
             if k in clip and k not in meta:
                 meta[k] = clip[k]
     return meta
@@ -233,7 +260,6 @@ def _load_meta(out_dir: Path, clip: dict | None = None, file: str = "") -> dict:
 
 def _load_full_words(out_dir: Path, clip: dict) -> list[dict]:
     """Load the full video transcript words if available; else fall back to clip words."""
-    # 1) Check clip_XX.json first
     f = clip.get("file")
     if f:
         detail = _load_clip_detail(out_dir, f)
@@ -241,7 +267,6 @@ def _load_full_words(out_dir: Path, clip: dict) -> list[dict]:
         if words:
             return words
 
-    # 2) Check common transcript files
     for name in ("transcript.json", "words.json", "asr.json", "meta.json", "info.json"):
         p = out_dir / name
         if not p.exists():
@@ -254,7 +279,6 @@ def _load_full_words(out_dir: Path, clip: dict) -> list[dict]:
         if words:
             return words
 
-    # 3) Fallback: words stored directly on the index.json entry
     return _words_from_obj(clip.get("words") or [])
 
 
@@ -278,13 +302,32 @@ def _probe_video_info(video: Path) -> tuple[int, int, float]:
         return 1080, 1920, 0.0
 
 
+def _resolve_candidate_path(val: str, out_dir: Path, repo_root: Path) -> Path | None:
+    if not val:
+        return None
+    s = str(val).replace("\\", "/")
+    for base in (Path.cwd(), repo_root, out_dir, repo_root.parent):
+        p = Path(s)
+        if p.is_absolute() and p.exists():
+            return p.resolve()
+        cand = (base / s).resolve()
+        if cand.exists():
+            return cand
+    return None
+
+
 def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
     """Locate the original source video used to render this clip."""
-    # 1) Explicit path in metadata
-    for key in ("source_path", "video_path", "local_file", "source", "video", "input"):
+    out_root = Path(cfg.get("output_dir", "output")).resolve()
+    repo_root = out_root.parent
+
+    # 1) Explicit path in metadata (handles relative paths like .work\downloads\...)
+    for key in ("video", "source_path", "video_path", "local_file", "source", "input"):
         val = meta.get(key)
-        if val and Path(val).exists():
-            return Path(val).resolve()
+        if val:
+            resolved = _resolve_candidate_path(val, out_dir, repo_root)
+            if resolved and resolved.exists():
+                return resolved
 
     # 2) Common filenames inside out_dir
     for name in ("source.mp4", "video.mp4", "input.mp4", "original.mp4", "src.mp4", "download.mp4"):
@@ -293,8 +336,6 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
             return p.resolve()
 
     # 3) Search repo .work/downloads by matching normalized slug
-    out_root = Path(cfg.get("output_dir", "output")).resolve()
-    repo_root = out_root.parent
     downloads_dirs = [
         repo_root / ".work" / "downloads",
         Path(cfg.get("cache_dir", "")) if cfg.get("cache_dir") else None,
@@ -309,10 +350,8 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
             p for p in base.iterdir()
             if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".mov", ".webm", ".m4v")
         ]
-        # exact/contains normalized slug match
         matches = [p for p in video_files if target_slug and target_slug in _norm_slug(p.stem)]
         if not matches:
-            # fallback: match tail id part after "youtube_"
             tail = target_slug.split("youtube_", 1)[-1] if "youtube_" in target_slug else target_slug
             matches = [p for p in video_files if tail and tail in _norm_slug(p.stem)]
         if matches:
@@ -326,12 +365,15 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
 
     raise FileNotFoundError(
         f"Could not locate source video for {out_dir}. "
-        f"Place source.mp4 in that folder or add a 'source_path' key in meta.json."
+        f"Place source.mp4 in that folder or add a 'source_path'/'video' key in meta.json."
     )
 
 
-def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: float, new_words: list[dict]) -> None:
-    """Update index.json and clip_XX.json with new timestamps/words."""
+def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: float,
+                       new_words: list[dict], lang: str | None = None) -> None:
+    """Update index.json and clip_XX.json with new timestamps/words/lang."""
+    transcript = " ".join(w["w"] for w in new_words).strip() if new_words else None
+
     idx_path = out_dir / "index.json"
     if idx_path.exists():
         clips_list = json.loads(idx_path.read_text(encoding="utf-8"))
@@ -341,6 +383,9 @@ def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: floa
                 c["end"] = round(new_end, 2)
                 if new_words:
                     c["words"] = new_words
+                    c["transcript"] = transcript
+                if lang:
+                    c["lang"] = lang
                 break
         tmp = idx_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(clips_list, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -356,9 +401,185 @@ def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: floa
                 detail["end"] = round(new_end, 2)
                 if new_words:
                     detail["words"] = new_words
+                    detail["transcript"] = transcript
+                if lang:
+                    detail["lang"] = lang
                 detail_path.write_text(json.dumps(detail, indent=2, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
+
+
+def _extract_pcm_f32(video: Path, start: float, dur: float) -> "np.ndarray | None":
+    if np is None:
+        return None
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffmpeg", "-v", "error",
+                "-ss", f"{max(0.0, start):.3f}", "-t", f"{max(0.1, dur):.3f}",
+                "-i", str(video),
+                "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
+            ]
+        )
+        return np.frombuffer(raw, dtype=np.float32).copy()
+    except Exception:
+        return None
+
+
+def _transcribe_segment(cfg: dict, video: Path, start: float, end: float,
+                        whisper_lang: str | None) -> list[dict]:
+    """Transcribe [start, end] from source video via repo analyze.transcribe_window."""
+    from . import analyze
+
+    pad = 0.5
+    seg_start = max(0.0, start - pad)
+    seg_end = end + pad
+    dur = max(0.5, seg_end - seg_start)
+    pcm = _extract_pcm_f32(video, seg_start, dur)
+    if pcm is None or len(pcm) == 0:
+        return []
+
+    words = analyze.transcribe_window(
+        pcm, 0.0, float(len(pcm)) / 16000.0,
+        cfg.get("whisper_model", "mlx-community/whisper-large-v3-turbo"),
+        whisper_lang,
+    )
+    out = []
+    for w in words or []:
+        nw = _normalize_word(w)
+        if nw:
+            # convert segment-relative timestamps back to source video time
+            nw["s"] = round(nw["s"] + seg_start, 3)
+            nw["e"] = round(nw["e"] + seg_start, 3)
+            out.append(nw)
+    out.sort(key=lambda x: x["s"])
+    return [w for w in out if w["e"] > start and w["s"] < end]
+
+
+def _google_translate_text(text: str, target_lang: str, timeout: float = 8.0) -> str | None:
+    """Free Google Translate web endpoint (no API key)."""
+    if not text.strip():
+        return ""
+    try:
+        qs = urllib.parse.urlencode({
+            "client": "gtx",
+            "sl": "auto",
+            "tl": target_lang,
+            "dt": "t",
+            "q": text,
+        })
+        url = "https://translate.googleapis.com/translate_a/single?" + qs
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        parts = []
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            for seg in data[0]:
+                if isinstance(seg, list) and seg and isinstance(seg[0], str):
+                    parts.append(seg[0])
+        out = "".join(parts).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def _chunk_words_for_translation(words: list[dict], max_words: int = 6) -> list[list[dict]]:
+    chunks, cur = [], []
+    for i, w in enumerate(words):
+        cur.append(w)
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        gap = (nxt["s"] - w["e"]) if nxt else 999.0
+        punct = bool(re.search(r"[.!?,;:]$", w["w"]))
+        if len(cur) >= max_words or gap > 0.45 or punct:
+            chunks.append(cur)
+            cur = []
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _translate_words(words: list[dict], target_lang: str) -> list[dict]:
+    """Translate word list into target_lang while keeping timings synced."""
+    if not words or target_lang in ("original", ""):
+        return words
+
+    out = []
+    for chunk in _chunk_words_for_translation(words):
+        src_text = " ".join(w["w"] for w in chunk).strip()
+        tr = _google_translate_text(src_text, target_lang)
+        if not tr:
+            out.extend(chunk)
+            continue
+
+        toks = [t for t in re.split(r"\s+", tr.strip()) if t]
+        if not toks:
+            out.extend(chunk)
+            continue
+
+        c_start = chunk[0]["s"]
+        c_end = max(chunk[-1]["e"], c_start + 0.25)
+        total_len = sum(max(1, len(t)) for t in toks)
+        span = max(0.25, c_end - c_start)
+        t_cur = c_start
+        for j, tok in enumerate(toks):
+            frac = max(1, len(tok)) / total_len
+            dt = span * frac
+            t_next = c_end if j == len(toks) - 1 else min(c_end, t_cur + max(0.12, dt))
+            out.append({"w": tok, "s": round(t_cur, 3), "e": round(t_next, 3)})
+            t_cur = t_next
+    out.sort(key=lambda x: x["s"])
+    return out
+
+
+def _prepare_words_for_language(
+    cfg: dict,
+    source_video: Path,
+    new_start: float,
+    new_end: float,
+    existing_words: list[dict],
+    lang: str,
+) -> tuple[list[dict], str]:
+    """Return (words, effective_lang) for the requested subtitle language."""
+    lang = (lang or "original").strip().lower()
+
+    if lang == "hinglish":
+        from . import translit
+        base = _transcribe_segment(cfg, source_video, new_start, new_end, cfg.get("language") or None)
+        if not base:
+            base = [w for w in existing_words if new_start <= w["s"] < new_end]
+        return [{**w, "w": translit.hinglish(w["w"])} for w in base], "hinglish"
+
+    if lang == "original":
+        base = _transcribe_segment(cfg, source_video, new_start, new_end, cfg.get("language") or None)
+        if not base:
+            base = [w for w in existing_words if new_start <= w["s"] < new_end]
+        return base, "original"
+
+    # Specific ISO code (e.g. en, de, es, fr, ja...)
+    if lang == "en":
+        # Force Whisper to English so English audio isn't misdetected as German
+        base = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
+        if base:
+            return base, "en"
+        # Fallback: translate existing words to English
+        fallback = [w for w in existing_words if new_start <= w["s"] < new_end]
+        if fallback:
+            return _translate_words(fallback, "en"), "en"
+        return [], "en"
+
+    # Non-English target language: transcribe spoken language first, then translate captions
+    spoken = _transcribe_segment(cfg, source_video, new_start, new_end, None)
+    if spoken:
+        # If spoken words already look target lang? still translate (safe)
+        translated = _translate_words(spoken, lang)
+        if translated:
+            return translated, lang
+        return spoken, lang
+
+    fallback = [w for w in existing_words if new_start <= w["s"] < new_end]
+    if fallback:
+        return _translate_words(fallback, lang), lang
+    return [], lang
 
 
 def trim_clip(
@@ -368,9 +589,10 @@ def trim_clip(
     file: str,
     new_start: float,
     new_end: float,
+    lang: str = "original",
     creators: list[dict] | None = None,
 ) -> dict:
-    """Re-render one clip with manual start/end overrides (local ffmpeg only)."""
+    """Re-render one clip with manual start/end overrides and subtitle language."""
     out_dir_p = Path(out_dir).resolve()
     idx_path = out_dir_p / "index.json"
     if not idx_path.exists():
@@ -381,7 +603,6 @@ def trim_clip(
     if clip is None:
         raise ValueError(f"Clip file '{file}' not found in index.json")
 
-    # Try DB row (optional)
     row = None
     try:
         row = con.execute("SELECT * FROM videos WHERE out_dir = ?", (str(out_dir),)).fetchone()
@@ -419,7 +640,14 @@ def trim_clip(
         raise ValueError("Clip duration must be at least 0.5 seconds")
 
     all_words = _load_full_words(out_dir_p, clip)
-    new_words = [w for w in all_words if new_start <= w["s"] < new_end]
+    new_words, eff_lang = _prepare_words_for_language(
+        cfg=cfg,
+        source_video=source_video,
+        new_start=new_start,
+        new_end=new_end,
+        existing_words=all_words,
+        lang=lang,
+    )
 
     detail = _load_clip_detail(out_dir_p, file)
     updated_clip = dict(clip)
@@ -431,8 +659,8 @@ def trim_clip(
     updated_clip["end"] = round(new_end, 2)
     if new_words:
         updated_clip["words"] = new_words
+        updated_clip["transcript"] = " ".join(w["w"] for w in new_words).strip()
 
-    # Ensure render.py-required fields
     peak_val = _safe_float(updated_clip.get("peak"), 0.0)
     if peak_val <= 0:
         peak_val = (new_start + new_end) / 2.0
@@ -451,21 +679,27 @@ def trim_clip(
     work_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir_p / file
 
+    # Prevent render.py from re-transliterating Hindi when we already prepared words
+    render_cfg = dict(cfg)
+    render_cfg["captions"] = {**cfg.get("captions", {}), "lang": "original"}
+
+    # Call existing render() signature (no start_override/end_override kwargs)
     render_mod.render(
-         clip=updated_clip,
+        clip=updated_clip,
         src_info={"width": width, "height": height, "duration": dur},
         video=source_video,
-        cfg=cfg,
+        cfg=render_cfg,
         out_path=out_path,
         work=work_dir,
     )
 
-    _update_clip_files(out_dir_p, file, new_start, new_end, new_words)
+    _update_clip_files(out_dir_p, file, new_start, new_end, new_words, lang=eff_lang)
 
     if creators is not None:
         build(cfg, con, creators)
 
-    return {"ok": True, "start": updated_clip["start"], "end": updated_clip["end"], "file": file}
+    return {"ok": True, "start": updated_clip["start"], "end": updated_clip["end"],
+            "file": file, "lang": eff_lang}
 
 
 def _scan_output_clips(cfg: dict) -> list[dict]:
@@ -521,7 +755,6 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
         videos = []
         checks = {}
 
-    # 1) Clips from tracker DB (if any)
     clips = []
     seen = set()
     for v in videos:
@@ -548,7 +781,6 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
             c["_out_dir"] = str(sub.resolve())
             clips.append(c)
 
-    # 2) Auto-discovered clips from output/*/index.json
     for c in _scan_output_clips(cfg):
         key = (str(Path(c["_out_dir"]).resolve()), c["file"])
         if key in seen:
@@ -596,6 +828,15 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
         end = _safe_float(c.get("end"), start + 1.0)
         out_dir = c.get("_out_dir", "")
         file = c.get("file", "")
+        cur_lang = str(c.get("lang") or "en").lower()
+        lang_opts = []
+        known_codes = {code for code, _ in LANG_OPTIONS}
+        if cur_lang not in known_codes:
+            cur_lang = "original"
+        for code, label in LANG_OPTIONS:
+            sel = " selected" if code == cur_lang else ""
+            lang_opts.append(f'<option value="{_e(code)}"{sel}>{_e(label)}</option>')
+
         clip_html.append(
             f'<div class="clip" data-out-dir="{_e(out_dir)}" data-file="{_e(file)}">'
             f'<video src="{_e(c["_path"])}" controls preload="metadata" playsinline></video>'
@@ -605,6 +846,8 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
             f'<div><button data-copy="{_e(cap)}">copy caption</button> '
             f'<a class="sub" href="{_e(c["_path"])}" download>download</a></div>'
             f'<div class="trim">'
+            f'<div class="trim-row"><span>Lang</span>'
+            f'<select class="lang">{"".join(lang_opts)}</select></div>'
             f'<div class="trim-row"><span>Start</span>'
             f'<button class="btn-sm" onclick="adjustTrim(this,-5,\'s\')">-5s</button>'
             f'<button class="btn-sm" onclick="adjustTrim(this,-1,\'s\')">-1s</button>'
@@ -784,6 +1027,7 @@ def serve_dashboard(
                 file = payload["file"]
                 start = float(payload["start"])
                 end = float(payload["end"])
+                lang = str(payload.get("lang") or "original")
             except Exception as e:
                 self._send_json(400, {"ok": False, "error": f"bad request: {e}"})
                 return
@@ -797,6 +1041,7 @@ def serve_dashboard(
                         file=file,
                         new_start=start,
                         new_end=end,
+                        lang=lang,
                         creators=creators,
                     )
                 self._send_json(200, result)
