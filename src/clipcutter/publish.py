@@ -36,19 +36,24 @@ def publish_youtube(
     category_id: str = "22",
 ) -> dict:
     """Upload one video to YouTube via youtube-uploader-extra (browser automation)."""
+    import platform
     import subprocess
 
     cmd = [
         "youtube-uploader-extra",
         "upload",
-        "--profile", "chrome",          # borrow existing Chrome login
+        "--profile", "chrome",
         "--video", str(video_path),
         "--title", title[:100],
         "--description", description[:5000],
-        "--visibility", privacy,        # unlisted / private / public
+        "--visibility", privacy,
     ]
     if tags:
         cmd.extend(["--tags", ",".join(tags)])
+
+    # Windows: npm global bins are .cmd shims, subprocess needs cmd /c to resolve them
+    if platform.system() == "Windows":
+        cmd = ["cmd", "/c", *cmd]
 
     result = subprocess.run(cmd, capture_output=True, text=True)
 
@@ -62,7 +67,6 @@ def publish_youtube(
 
     video_id = url.rsplit("=", 1)[-1] if "watch?v=" in url else url.rsplit("/", 1)[-1]
     return {"platform": "youtube", "id": video_id, "url": url}
-
 def publish_creator_publish(
     platform: str,
     video_path: Path,
