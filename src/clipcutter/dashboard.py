@@ -1,8 +1,7 @@
 """A local HTML dashboard: creators, their videos, and every clip ready to post.
 
 Includes built-in manual trim (+/- buttons), per-clip subtitle language selection,
-and a standalone local web server that re-renders clips using local ffmpeg
-(no API keys required).
+YouTube .json3 caption recovery, and a standalone local web server (no API keys).
 """
 from __future__ import annotations
 
@@ -222,7 +221,6 @@ def _words_from_obj(obj) -> list[dict]:
 
 
 def _split_text_into_words(text: str, start: float, end: float) -> list[dict]:
-    """Fallback: split plain transcript text into timed words across [start, end]."""
     toks = [t for t in re.split(r"\s+", (text or "").strip()) if t]
     if not toks:
         return []
@@ -237,6 +235,113 @@ def _split_text_into_words(text: str, start: float, end: float) -> list[dict]:
         out.append({"w": tok, "s": round(cur, 3), "e": round(nxt, 3)})
         cur = nxt
     return out
+
+
+def _parse_json3(path: Path, win_start: float, win_end: float) -> list[dict]:
+    """Parse a YouTube .json3 caption file into word-level dicts."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    events = data.get("events") if isinstance(data, dict) else None
+    if not isinstance(events, list):
+        return []
+
+    out: list[dict] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        t0_ms = ev.get("tStartMs")
+        if t0_ms is None:
+            continue
+        t0 = t0_ms / 1000.0
+        dur_ms = ev.get("dDurationMs") or 0
+        t1 = t0 + max(0.05, dur_ms / 1000.0)
+        segs = ev.get("segs")
+        if not isinstance(segs, list) or not segs:
+            continue
+
+        # Check if segs have per-word tOffsetMs
+        has_offsets = any(isinstance(sg, dict) and sg.get("tOffsetMs") is not None for sg in segs)
+        if has_offsets and len(segs) > 1:
+            for i, sg in enumerate(segs):
+                if not isinstance(sg, dict):
+                    continue
+                txt = str(sg.get("utf8", "")).strip()
+                if not txt:
+                    continue
+                off = (sg.get("tOffsetMs") or 0) / 1000.0
+                ws = t0 + off
+                if i + 1 < len(segs) and isinstance(segs[i + 1], dict):
+                    noff = (segs[i + 1].get("tOffsetMs") or dur_ms) / 1000.0
+                    we = t0 + max(off + 0.05, noff)
+                else:
+                    we = max(ws + 0.05, t1)
+                if we > win_start and ws < win_end:
+                    out.append({"w": txt, "s": round(ws, 3), "e": round(we, 3)})
+        else:
+            full = " ".join(str(sg.get("utf8", "")) for sg in segs if isinstance(sg, dict)).strip()
+            if not full:
+                continue
+            toks = full.split()
+            if not toks:
+                continue
+            span = max(0.1, t1 - t0)
+            tot = sum(max(1, len(tk)) for tk in toks)
+            cur = t0
+            for j, tk in enumerate(toks):
+                dt = span * max(1, len(tk)) / tot
+                nxt = t1 if j == len(toks) - 1 else min(t1, cur + max(0.08, dt))
+                if nxt > win_start and cur < win_end:
+                    out.append({"w": tk, "s": round(cur, 3), "e": round(nxt, 3)})
+                cur = nxt
+
+    out.sort(key=lambda x: x["s"])
+    return [w for w in out if w["e"] > win_start - 0.3 and w["s"] < win_end + 0.3]
+
+
+def _find_downloads_dir(cfg: dict, out_dir: Path) -> Path | None:
+    out_root = Path(cfg.get("output_dir", "output")).resolve()
+    repo_root = out_root.parent
+    for base in (
+        repo_root / ".work" / "downloads",
+        out_root / ".work" / "downloads",
+        Path(cfg.get("cache_dir", "")) if cfg.get("cache_dir") else None,
+        Path(cfg.get("work_dir", "")) if cfg.get("work_dir") else None,
+    ):
+        if base and base.exists():
+            return base.resolve()
+    return None
+
+
+def _load_json3_words(cfg: dict, out_dir: Path, start: float, end: float) -> list[dict]:
+    """Search .work/downloads for matching YouTube .json3 captions."""
+    dl = _find_downloads_dir(cfg, out_dir)
+    if not dl:
+        return []
+    target_slug = _norm_slug(out_dir.name)
+    tail = target_slug.split("youtube_", 1)[-1] if "youtube_" in target_slug else target_slug
+
+    json3_files = sorted(dl.glob("*.json3"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not json3_files:
+        return []
+
+    matches = []
+    for p in json3_files:
+        stem_slug = _norm_slug(p.name.split(".")[0])
+        if (tail and tail in stem_slug) or (target_slug and target_slug in stem_slug):
+            matches.append(p)
+    if not matches:
+        return []
+
+    # Prefer original/English files, but parse the first with words
+    matches.sort(key=lambda p: (0 if ("orig" in p.name.lower() or ".en" in p.name.lower()) else 1))
+    for p in matches:
+        words = _parse_json3(p, start, end)
+        if len(words) >= 3:
+            print(f"[dashboard] loaded {len(words)} words from {p.name}", flush=True)
+            return words
+    return []
 
 
 def _load_clip_detail(out_dir: Path, file: str) -> dict:
@@ -277,19 +382,24 @@ def _load_meta(out_dir: Path, clip: dict | None = None, file: str = "") -> dict:
     return meta
 
 
-def _load_full_words(out_dir: Path, clip: dict) -> list[dict]:
+def _load_full_words(cfg: dict, out_dir: Path, clip: dict) -> list[dict]:
     start = _safe_float(clip.get("start"), 0.0)
     end = _safe_float(clip.get("end"), 0.0)
+
+    # 1) YouTube .json3 captions (best recovery for trimmed/expanded windows)
+    j3 = _load_json3_words(cfg, out_dir, start, end)
+    if j3:
+        return j3
+
+    # 2) clip_XX.json
     f = clip.get("file")
     if f:
         detail = _load_clip_detail(out_dir, f)
         words = _words_from_obj(detail)
-        if words:
-            if start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words):
-                pass
-            else:
-                return words
+        if words and not (start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words)):
+            return words
 
+    # 3) transcript.json / words.json / meta.json
     for name in ("transcript.json", "words.json", "asr.json", "meta.json", "info.json"):
         p = out_dir / name
         if not p.exists():
@@ -299,11 +409,10 @@ def _load_full_words(out_dir: Path, clip: dict) -> list[dict]:
         except Exception:
             continue
         words = _words_from_obj(data)
-        if words:
-            if start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words):
-                continue
+        if words and not (start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words)):
             return words
 
+    # 4) clip words
     words = _words_from_obj(clip.get("words") or [])
     if words and start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words):
         return []
@@ -353,7 +462,6 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
         if val:
             resolved = _resolve_candidate_path(val, out_dir, repo_root)
             if resolved and resolved.exists():
-                # If it's a .video.mp4, check if a merged .mp4 exists alongside it
                 if resolved.name.endswith(".video.mp4"):
                     merged = resolved.with_name(resolved.name.replace(".video.mp4", ".mp4"))
                     if merged.exists() and merged.stat().st_size > 0:
@@ -365,26 +473,16 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
         if p.exists() and p.stat().st_size > 0:
             return p.resolve()
 
-    downloads_dirs = [
-        repo_root / ".work" / "downloads",
-        Path(cfg.get("cache_dir", "")) if cfg.get("cache_dir") else None,
-        Path(cfg.get("work_dir", "")) if cfg.get("work_dir") else None,
-        out_root / ".work" / "downloads",
-    ]
-    target_slug = _norm_slug(out_dir.name)
-    for base in downloads_dirs:
-        if not base or not base.exists():
-            continue
+    dl = _find_downloads_dir(cfg, out_dir)
+    if dl:
+        target_slug = _norm_slug(out_dir.name)
+        tail = target_slug.split("youtube_", 1)[-1] if "youtube_" in target_slug else target_slug
         video_files = [
-            p for p in base.iterdir()
+            p for p in dl.iterdir()
             if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".mov", ".webm", ".m4v")
         ]
-        matches = [p for p in video_files if target_slug and target_slug in _norm_slug(p.stem)]
-        if not matches:
-            tail = target_slug.split("youtube_", 1)[-1] if "youtube_" in target_slug else target_slug
-            matches = [p for p in video_files if tail and tail in _norm_slug(p.stem)]
+        matches = [p for p in video_files if tail and tail in _norm_slug(p.stem)]
         if matches:
-            # Prefer merged .mp4 over .video.mp4
             non_video_only = [p for p in matches if not p.name.lower().endswith(".video.mp4")]
             pick_pool = non_video_only or matches
             pick_pool.sort(key=lambda p: p.stat().st_mtime, reverse=True)
@@ -453,7 +551,7 @@ def _extract_pcm_f32(video: Path, start: float, dur: float) -> "np.ndarray | Non
             ]
         )
         if not raw:
-            print(f"[dashboard] ffmpeg extracted 0 bytes of audio from {video.name}", file=sys.stderr)
+            print(f"[dashboard] ffmpeg extracted 0 bytes from {video.name}", file=sys.stderr)
             return None
         return np.frombuffer(raw, dtype=np.float32).copy()
     except Exception as e:
@@ -483,10 +581,13 @@ def _transcribe_segment(cfg: dict, video: Path, start: float, end: float,
                 try_model,
                 whisper_lang,
             )
-            if words:
+            # Reject tiny/hallucinated results on long audio (e.g. 2 words for 26s)
+            if words and (len(words) >= 3 or dur < 5.0):
                 break
+            words = []
         except Exception as e:
             print(f"[dashboard] transcribe failed ({try_model}, lang={whisper_lang}): {e}", file=sys.stderr, flush=True)
+            words = []
 
     out = []
     if not words:
@@ -514,6 +615,9 @@ def _transcribe_segment(cfg: dict, video: Path, start: float, end: float,
             out.append(nw)
     out.sort(key=lambda x: x["s"])
     filtered = [w for w in out if w["e"] > start - 0.2 and w["s"] < end + 0.2]
+    if len(filtered) < 3 and (end - start) > 5.0:
+        print(f"[dashboard] rejecting tiny transcription ({len(filtered)} words for {end-start:.1f}s)", flush=True)
+        return []
     print(f"[dashboard] transcribed {len(filtered)} words (offset={offset:.2f})", flush=True)
     return filtered
 
@@ -592,6 +696,17 @@ def _translate_words(words: list[dict], target_lang: str) -> list[dict]:
     return out
 
 
+def _looks_like_lang(words: list[dict], lang: str) -> bool:
+    if not words:
+        return False
+    sample = " ".join(w["w"] for w in words[:20]).lower()
+    if lang == "en":
+        return any(k in sample for k in (" the ", " and ", " you ", " what ", " this ", " that ", " is ", " to ", " of ", " my ", " it "))
+    if lang == "de":
+        return any(k in sample for k in (" der ", " die ", " das ", " und ", " ich ", " nicht ", " ist ", " ein ", " mit ", " zu "))
+    return False
+
+
 def _prepare_words_for_language(
     cfg: dict,
     source_video: Path,
@@ -603,49 +718,51 @@ def _prepare_words_for_language(
 ) -> tuple[list[dict], str]:
     lang = (lang or "original").strip().lower()
 
-    def _fallback():
+    def _window_words():
         w = [x for x in existing_words if x["e"] > new_start - 0.5 and x["s"] < new_end + 0.5]
         if w:
             return w
-        # Last resort: split plain transcript text across the clip window
         return _split_text_into_words(fallback_text, new_start, new_end)
+
+    base = _window_words()
+
+    if lang == "original":
+        if base:
+            return base, "original"
+        tr = _transcribe_segment(cfg, source_video, new_start, new_end, cfg.get("language") or None)
+        return tr, "original"
 
     if lang == "hinglish":
         from . import translit
-        base = _transcribe_segment(cfg, source_video, new_start, new_end, cfg.get("language") or None)
-        if not base:
-            base = _fallback()
-        return [{**w, "w": translit.hinglish(w["w"])} for w in base], "hinglish"
-
-    if lang == "original":
-        base = _transcribe_segment(cfg, source_video, new_start, new_end, cfg.get("language") or None)
-        if not base:
-            base = _fallback()
-        return base, "original"
+        if base:
+            return [{**w, "w": translit.hinglish(w["w"])} for w in base], "hinglish"
+        tr = _transcribe_segment(cfg, source_video, new_start, new_end, cfg.get("language") or None)
+        return [{**w, "w": translit.hinglish(w["w"])} for w in tr], "hinglish"
 
     if lang == "en":
-        base = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
-        if base:
+        if base and _looks_like_lang(base, "en"):
             return base, "en"
-        fallback = _fallback()
-        if fallback:
-            # If words already look English, keep them; else translate
-            sample = " ".join(w["w"] for w in fallback[:8]).lower()
-            if any(k in sample for k in ("the", "and", "you", "what", "this", "that", "is", "to")):
-                return fallback, "en"
-            return _translate_words(fallback, "en"), "en"
+        if base:
+            translated = _translate_words(base, "en")
+            if translated:
+                return translated, "en"
+            return base, "en"
+        tr = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
+        if tr:
+            return tr, "en"
         return [], "en"
+
+    # Other target languages: translate existing words directly (preserves all words)
+    if base:
+        translated = _translate_words(base, lang)
+        if translated:
+            return translated, lang
+        return base, lang
 
     spoken = _transcribe_segment(cfg, source_video, new_start, new_end, None)
     if spoken:
         translated = _translate_words(spoken, lang)
-        if translated:
-            return translated, lang
-        return spoken, lang
-
-    fallback = _fallback()
-    if fallback:
-        return _translate_words(fallback, lang), lang
+        return translated or spoken, lang
     return [], lang
 
 
@@ -690,7 +807,7 @@ def trim_clip(
     detail = _load_clip_detail(out_dir_p, file)
     fallback_text = str(detail.get("transcript") or clip.get("transcript") or "")
 
-    all_words = _load_full_words(out_dir_p, clip)
+    all_words = _load_full_words(cfg, out_dir_p, clip)
     print(f"[dashboard] trim {file}: start={new_start:.2f} end={new_end:.2f} lang={lang} "
           f"source={source_video.name} existing_words={len(all_words)}", flush=True)
 
@@ -706,8 +823,8 @@ def trim_clip(
 
     if not new_words:
         raise RuntimeError(
-            "No caption words available for this clip, and transcript fallback was empty. "
-            "Check the PowerShell console for [dashboard] logs."
+            "No caption words available for this clip. "
+            "Check that .work/downloads has a .json3 caption file for this video, or re-run the main clipper once."
         )
 
     print(f"[dashboard] using {len(new_words)} words (effective lang={eff_lang})", flush=True)
