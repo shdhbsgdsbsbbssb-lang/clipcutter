@@ -313,7 +313,8 @@ def _find_downloads_dir(cfg: dict, out_dir: Path) -> Path | None:
     return None
 
 
-def _load_json3_words(cfg: dict, out_dir: Path, start: float, end: float) -> list[dict]:
+def _load_json3_words(cfg: dict, out_dir: Path, start: float, end: float,
+                      prefer_lang: str | None = None) -> list[dict]:
     """Search .work/downloads for matching YouTube .json3 captions."""
     dl = _find_downloads_dir(cfg, out_dir)
     if not dl:
@@ -333,7 +334,23 @@ def _load_json3_words(cfg: dict, out_dir: Path, start: float, end: float) -> lis
     if not matches:
         return []
 
-    matches.sort(key=lambda p: (0 if ("orig" in p.name.lower() or ".en" in p.name.lower()) else 1))
+    def _rank(p: Path) -> tuple:
+        name = p.name.lower()
+        score = 0
+        if prefer_lang == "en":
+            if ".en" in name or "en-orig" in name or name.endswith(".en.json3"):
+                score -= 2
+            if "-orig" in name and ".en" not in name:
+                score += 1
+        elif prefer_lang == "de":
+            if ".de" in name or "de-orig" in name:
+                score -= 2
+        else:
+            if "-orig" in name or ".en" in name:
+                score -= 1
+        return (score, p.stat().st_mtime)
+
+    matches.sort(key=_rank)
     for p in matches:
         words = _parse_json3(p, start, end)
         if len(words) >= 3:
@@ -380,12 +397,12 @@ def _load_meta(out_dir: Path, clip: dict | None = None, file: str = "") -> dict:
     return meta
 
 
-def _load_full_words(cfg: dict, out_dir: Path, clip: dict) -> list[dict]:
+def _load_full_words(cfg: dict, out_dir: Path, clip: dict, prefer_lang: str | None = None) -> list[dict]:
     start = _safe_float(clip.get("start"), 0.0)
     end = _safe_float(clip.get("end"), 0.0)
 
     # 1) YouTube .json3 captions (best recovery for trimmed/expanded windows)
-    j3 = _load_json3_words(cfg, out_dir, start, end)
+    j3 = _load_json3_words(cfg, out_dir, start, end, prefer_lang=prefer_lang)
     if j3:
         return j3
 
@@ -415,6 +432,21 @@ def _load_full_words(cfg: dict, out_dir: Path, clip: dict) -> list[dict]:
     if words and start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words):
         return []
     return words
+
+
+def _has_audio_stream(video: Path) -> bool:
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0",
+                str(video),
+            ],
+            text=True,
+        ).strip()
+        return bool(out)
+    except Exception:
+        return False
 
 
 def _probe_video_info(video: Path) -> tuple[int, int, float]:
@@ -455,21 +487,22 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
     out_root = Path(cfg.get("output_dir", "output")).resolve()
     repo_root = out_root.parent
 
+    candidates: list[Path] = []
     for key in ("video", "source_path", "video_path", "local_file", "source", "input"):
         val = meta.get(key)
         if val:
             resolved = _resolve_candidate_path(val, out_dir, repo_root)
             if resolved and resolved.exists():
+                candidates.append(resolved)
                 if resolved.name.endswith(".video.mp4"):
                     merged = resolved.with_name(resolved.name.replace(".video.mp4", ".mp4"))
                     if merged.exists() and merged.stat().st_size > 0:
-                        return merged.resolve()
-                return resolved
+                        candidates.append(merged.resolve())
 
     for name in ("source.mp4", "video.mp4", "input.mp4", "original.mp4", "src.mp4", "download.mp4"):
         p = out_dir / name
         if p.exists() and p.stat().st_size > 0:
-            return p.resolve()
+            candidates.append(p.resolve())
 
     dl = _find_downloads_dir(cfg, out_dir)
     if dl:
@@ -484,11 +517,18 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
             non_video_only = [p for p in matches if not p.name.lower().endswith(".video.mp4")]
             pick_pool = non_video_only or matches
             pick_pool.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            return pick_pool[0].resolve()
+            candidates.extend(p.resolve() for p in pick_pool[:2])
 
     for p in out_dir.glob("*.mp4"):
         if "clip_" not in p.name.lower() and p.name.lower() not in ("source.mp4", "video.mp4"):
-            return p.resolve()
+            candidates.append(p.resolve())
+
+    # Prefer the candidate with an audio stream (merged mp4) over video-only `.video.mp4`
+    for c in candidates:
+        if _has_audio_stream(c):
+            return c
+    if candidates:
+        return candidates[0]
 
     raise FileNotFoundError(
         f"Could not locate source video for {out_dir}. "
@@ -538,6 +578,9 @@ def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: floa
 
 def _extract_pcm_f32(video: Path, start: float, dur: float) -> "np.ndarray | None":
     if np is None:
+        return None
+    if not _has_audio_stream(video):
+        print(f"[dashboard] skipping whisper: {video.name} has no audio stream", flush=True)
         return None
     try:
         raw = subprocess.check_output(
@@ -619,13 +662,13 @@ def _transcribe_segment(cfg: dict, video: Path, start: float, end: float,
     return filtered
 
 
-def _google_translate_text(text: str, target_lang: str, timeout: float = 8.0) -> str | None:
+def _google_translate_text(text: str, target_lang: str, source_lang: str = "auto", timeout: float = 8.0) -> str | None:
     if not text.strip():
         return ""
     try:
         qs = urllib.parse.urlencode({
             "client": "gtx",
-            "sl": "auto",
+            "sl": source_lang or "auto",
             "tl": target_lang,
             "dt": "t",
             "q": text,
@@ -642,7 +685,7 @@ def _google_translate_text(text: str, target_lang: str, timeout: float = 8.0) ->
         out = "".join(parts).strip()
         return out or None
     except Exception as e:
-        print(f"[dashboard] translate failed ({target_lang}): {e}", file=sys.stderr)
+        print(f"[dashboard] translate failed ({source_lang}->{target_lang}): {e}", file=sys.stderr)
         return None
 
 
@@ -661,14 +704,14 @@ def _chunk_words_for_translation(words: list[dict], max_words: int = 6) -> list[
     return chunks
 
 
-def _translate_words(words: list[dict], target_lang: str) -> list[dict]:
-    if not words or target_lang in ("original", ""):
+def _translate_words(words: list[dict], target_lang: str, source_lang: str = "auto") -> list[dict]:
+    if not words or not target_lang or target_lang == "original":
         return words
 
     out = []
     for chunk in _chunk_words_for_translation(words):
         src_text = " ".join(w["w"] for w in chunk).strip()
-        tr = _google_translate_text(src_text, target_lang)
+        tr = _google_translate_text(src_text, target_lang, source_lang=source_lang)
         if not tr:
             out.extend(chunk)
             continue
@@ -693,15 +736,57 @@ def _translate_words(words: list[dict], target_lang: str) -> list[dict]:
     return out
 
 
-def _looks_like_lang(words: list[dict], lang: str) -> bool:
+_DE_WORDS = {
+    "der", "die", "das", "und", "ich", "nicht", "ist", "ein", "eine", "mit", "zu",
+    "vielleicht", "täusche", "mich", "konzentrier", "dich", "folge", "weihnachtsnacht",
+    "bruder", "darfst", "diesen", "spielen", "keine", "öffnen", "hör", "auf", "mann",
+    "ach", "mein", "meine", "dein", "was", "wir", "ihr", "sie", "es", "bin", "bist",
+    "haben", "hat", "wird", "werden", "kann", "können", "muss", "müssen", "warum",
+    "wie", "wo", "wer", "jetzt", "noch", "schon", "sehr", "aber", "oder", "wenn",
+}
+_ES_WORDS = {"que", "los", "las", "una", "por", "para", "con", "como", "pero", "más", "esto", "eso", "muy", "pero"}
+_FR_WORDS = {"les", "des", "une", "pour", "avec", "dans", "pas", "sur", "mais", "est", "que", "qui"}
+
+
+def _detect_words_language(words: list[dict]) -> str:
+    """Return 'en', 'de', 'es', 'fr', 'other', or 'unknown'."""
     if not words:
-        return False
-    sample = " " + " ".join(w["w"] for w in words[:20]).lower() + " "
-    if lang == "en":
-        return any(k in sample for k in (" the ", " and ", " you ", " what ", " this ", " that ", " is ", " to ", " of ", " my ", " it "))
-    if lang == "de":
-        return any(k in sample for k in (" der ", " die ", " das ", " und ", " ich ", " nicht ", " ist ", " ein ", " mit ", " zu "))
-    return False
+        return "unknown"
+    text = " ".join(str(w.get("w", "")) for w in words[:80])
+
+    # Non-Latin scripts
+    if re.search(r"[\u0900-\u097F]", text):
+        return "hi"
+    if re.search(r"[\u3040-\u30ff]", text):
+        return "ja"
+    if re.search(r"[\uac00-\ud7af]", text):
+        return "ko"
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return "zh"
+    if re.search(r"[\u0400-\u04FF]", text):
+        return "ru"
+    if re.search(r"[\u0600-\u06FF]", text):
+        return "ar"
+
+    toks = [re.sub(r"[^a-zA-Zà-ÿäöüß]", "", t.lower()) for t in text.split()]
+    toks = [t for t in toks if t]
+
+    de_hits = sum(1 for t in toks if t in _DE_WORDS)
+    es_hits = sum(1 for t in toks if t in _ES_WORDS)
+    fr_hits = sum(1 for t in toks if t in _FR_WORDS)
+
+    if de_hits >= 2 and de_hits >= es_hits and de_hits >= fr_hits:
+        return "de"
+    if es_hits >= 2 and es_hits > de_hits and es_hits >= fr_hits:
+        return "es"
+    if fr_hits >= 2 and fr_hits > de_hits and fr_hits > es_hits:
+        return "fr"
+
+    # If mostly Latin letters and not clearly German/Spanish/French, treat as English
+    latin = sum(1 for t in toks if re.fullmatch(r"[a-z]+", t))
+    if toks and latin / max(1, len(toks)) >= 0.7:
+        return "en"
+    return "other"
 
 
 def _prepare_words_for_language(
@@ -722,6 +807,7 @@ def _prepare_words_for_language(
         return _split_text_into_words(fallback_text, new_start, new_end)
 
     base = _window_words()
+    detected = _detect_words_language(base)
 
     if lang == "original":
         if base:
@@ -737,29 +823,43 @@ def _prepare_words_for_language(
         return [{**w, "w": translit.hinglish(w["w"])} for w in tr], "hinglish"
 
     if lang == "en":
-        # Try Whisper on audio first for better accuracy; fall back to existing words if audio is unavailable
-        tr = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
-        if tr:
-            return tr, "en"
-        if base and _looks_like_lang(base, "en"):
+        # 1) If existing words are already English, keep them verbatim (no Google Translate!)
+        if base and detected == "en":
             return base, "en"
-        if base:
-            translated = _translate_words(base, "en")
+
+        # 2) If existing words are foreign (e.g. German), translate them to English
+        if base and detected not in ("en", "unknown"):
+            translated = _translate_words(base, "en", source_lang=detected if detected != "other" else "auto")
             if translated:
                 return translated, "en"
             return base, "en"
+
+        # 3) Try Whisper on audio only if we have real audio and no good existing words
+        tr = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
+        if tr:
+            return tr, "en"
+
+        # 4) Fallback to whatever we have rather than mangling it
+        if base:
+            return base, "en"
         return [], "en"
 
-    # Other target languages: translate existing words directly (preserves all words)
+    # Other target languages (de, es, fr, etc.)
+    # If existing words are already in target language, keep them
+    if base and detected == lang:
+        return base, lang
+
     if base:
-        translated = _translate_words(base, lang)
+        src_lang = "en" if detected == "en" else ("auto" if detected in ("unknown", "other") else detected)
+        translated = _translate_words(base, lang, source_lang=src_lang)
         if translated:
             return translated, lang
         return base, lang
 
     spoken = _transcribe_segment(cfg, source_video, new_start, new_end, None)
     if spoken:
-        translated = _translate_words(spoken, lang)
+        src_lang = _detect_words_language(spoken)
+        translated = _translate_words(spoken, lang, source_lang="en" if src_lang == "en" else "auto")
         return translated or spoken, lang
     return [], lang
 
@@ -805,7 +905,8 @@ def trim_clip(
     detail = _load_clip_detail(out_dir_p, file)
     fallback_text = str(detail.get("transcript") or clip.get("transcript") or "")
 
-    all_words = _load_full_words(cfg, out_dir_p, clip)
+    prefer_lang = "en" if lang == "en" else (lang if lang not in ("original", "hinglish") else None)
+    all_words = _load_full_words(cfg, out_dir_p, clip, prefer_lang=prefer_lang)
     print(f"[dashboard] trim {file}: start={new_start:.2f} end={new_end:.2f} lang={lang} "
           f"source={source_video.name} existing_words={len(all_words)}", flush=True)
 
