@@ -452,14 +452,12 @@ def trim_clip(
     out_path = out_dir_p / file
 
     render_mod.render(
-        clip=updated_clip,
+         clip=updated_clip,
         src_info={"width": width, "height": height, "duration": dur},
         video=source_video,
         cfg=cfg,
         out_path=out_path,
         work=work_dir,
-        start_override=new_start,
-        end_override=new_end,
     )
 
     _update_clip_files(out_dir_p, file, new_start, new_end, new_words)
