@@ -1,7 +1,9 @@
 """A local HTML dashboard: creators, their videos, and every clip ready to post.
 
-Includes built-in manual trim (+/- buttons), per-clip subtitle language selection,
-YouTube .json3 caption recovery, and a standalone local web server (no API keys).
+Includes manual trim (+/- buttons), subtitle language selection, YouTube .json3
+caption recovery, publishing (YouTube + optional creator-publish platforms),
+and automatic cleanup (posted clips + 14-day stale clips). No API keys required
+for trimming; YouTube publishing uses your local OAuth client file.
 """
 from __future__ import annotations
 
@@ -27,6 +29,9 @@ try:
     import numpy as np
 except Exception:
     np = None
+
+from . import cleanup as cleanup_mod
+from . import publish as publish_mod
 
 CSS = """
 :root{--bg:#0b0b10;--card:#15151d;--line:#262633;--txt:#ececf1;--mut:#8b8b9a;--acc:#c8ff2e;--bad:#ff5470;--warn:#ffb020}
@@ -131,6 +136,63 @@ async function applyTrim(btn){
     status.textContent = 'error: ' + err.message;
     status.style.color = 'var(--bad)';
   }
+}
+
+/* ---------- Publish ---------- */
+let _pubCard = null;
+
+function openPublish(btn){
+  _pubCard = _clipCard(btn);
+  const hookEl = _pubCard.querySelector('b');
+  const capEl = _pubCard.querySelector('.cap');
+  document.getElementById('pubTitle').value = (hookEl ? hookEl.textContent : 'Clip').slice(0, 100);
+  document.getElementById('pubDesc').value = capEl ? capEl.textContent : '';
+  document.getElementById('pubStatus').textContent = '';
+  document.getElementById('pubGo').disabled = false;
+  document.getElementById('pubModal').style.display = 'flex';
+}
+
+function closePublish(){
+  document.getElementById('pubModal').style.display = 'none';
+}
+
+async function submitPublish(){
+  const status = document.getElementById('pubStatus');
+  const platforms = Array.from(document.querySelectorAll('#pubModal input[name=platform]:checked')).map(cb => cb.value);
+  if (!platforms.length) { status.textContent = 'Pick at least one platform'; return; }
+  status.textContent = 'Publishing…';
+  document.getElementById('pubGo').disabled = true;
+  try {
+    const res = await fetch('/api/publish', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        out_dir: _pubCard.dataset.outDir,
+        file: _pubCard.dataset.file,
+        platforms: platforms,
+        title: document.getElementById('pubTitle').value,
+        description: document.getElementById('pubDesc').value,
+        privacy: document.getElementById('pubPrivacy').value,
+        delete_after: document.getElementById('pubDelete').checked
+      })
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(JSON.stringify(data.errors || data.error || 'publish failed'));
+    status.textContent = 'Published ✓' + (data.deleted ? ' (local file deleted)' : '');
+    setTimeout(() => { closePublish(); location.reload(); }, 1200);
+  } catch (e) {
+    status.textContent = 'Error: ' + e.message;
+    document.getElementById('pubGo').disabled = false;
+  }
+}
+
+/* ---------- Cleanup ---------- */
+async function cleanNow(){
+  if (!confirm('Delete posted clips and clips untouched for 14+ days?')) return;
+  const res = await fetch('/api/cleanup', {method: 'POST'});
+  const data = await res.json();
+  alert('Deleted ' + (data.deleted_files || 0) + ' files, freed ' + Math.round((data.freed_bytes || 0) / 1e6) + ' MB');
+  location.reload();
 }
 """
 
@@ -744,7 +806,7 @@ _DE_WORDS = {
     "haben", "hat", "wird", "werden", "kann", "können", "muss", "müssen", "warum",
     "wie", "wo", "wer", "jetzt", "noch", "schon", "sehr", "aber", "oder", "wenn",
 }
-_ES_WORDS = {"que", "los", "las", "una", "por", "para", "con", "como", "pero", "más", "esto", "eso", "muy", "pero"}
+_ES_WORDS = {"que", "los", "las", "una", "por", "para", "con", "como", "pero", "más", "esto", "eso", "muy"}
 _FR_WORDS = {"les", "des", "une", "pour", "avec", "dans", "pas", "sur", "mais", "est", "que", "qui"}
 
 
@@ -782,7 +844,6 @@ def _detect_words_language(words: list[dict]) -> str:
     if fr_hits >= 2 and fr_hits > de_hits and fr_hits > es_hits:
         return "fr"
 
-    # If mostly Latin letters and not clearly German/Spanish/French, treat as English
     latin = sum(1 for t in toks if re.fullmatch(r"[a-z]+", t))
     if toks and latin / max(1, len(toks)) >= 0.7:
         return "en"
@@ -845,7 +906,6 @@ def _prepare_words_for_language(
         return [], "en"
 
     # Other target languages (de, es, fr, etc.)
-    # If existing words are already in target language, keep them
     if base and detected == lang:
         return base, lang
 
@@ -992,6 +1052,10 @@ def trim_clip(
     )
 
     _update_clip_files(out_dir_p, file, new_start, new_end, new_words, lang=eff_lang)
+    try:
+        cleanup_mod.touch_clip(out_dir_p, file)
+    except Exception:
+        pass
     print(f"[dashboard] rendered {out_path.name} with {len(new_words)} caption words", flush=True)
 
     if creators is not None:
@@ -1141,6 +1205,13 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
             sel = " selected" if code == cur_lang else ""
             lang_opts.append(f'<option value="{_e(code)}"{sel}>{_e(label)}</option>')
 
+        dl_url = (
+            "/api/download?out_dir="
+            + urllib.parse.quote(str(out_dir), safe="")
+            + "&file="
+            + urllib.parse.quote(str(file), safe="")
+        )
+
         clip_html.append(
             f'<div class="clip" data-out-dir="{_e(out_dir)}" data-file="{_e(file)}">'
             f'<video src="{_e(c["_path"])}" controls preload="metadata" playsinline></video>'
@@ -1148,7 +1219,8 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
             f'<span class="sub">virality · {_e(c["_creator"])}</span></div>'
             f'<b>{_e(c.get("hook", ""))}</b><div class="cap">{_e(cap)}</div>'
             f'<div><button data-copy="{_e(cap)}">copy caption</button> '
-            f'<a class="sub" href="{_e(c["_path"])}" download>download</a></div>'
+            f'<button class="btn-sm" onclick="openPublish(this)">Publish</button> '
+            f'<a class="sub" href="{_e(dl_url)}" download>download</a></div>'
             f'<div class="trim">'
             f'<div class="trim-row"><span>Lang</span>'
             f'<select class="lang">{"".join(lang_opts)}</select></div>'
@@ -1174,13 +1246,46 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
 <header><h1>clip<span>cutter</span> tracker</h1><div class="sub">updated {time.strftime('%d %b %Y, %H:%M')}</div>
 <div class="stats"><div class="stat"><b>{len(creators)}</b><small>creators</small></div>
 <div class="stat"><b>{n_done}</b><small>videos clipped</small></div><div class="stat"><b>{n_clips}</b><small>clips ready</small></div>
-<div class="stat"><b>{n_queue}</b><small>in queue</small></div><div class="stat"><b>{n_fail}</b><small>failed</small></div></div></header>
+<div class="stat"><b>{n_queue}</b><small>in queue</small></div><div class="stat"><b>{n_fail}</b><small>failed</small></div></div>
+<div style="margin-top:12px;"><button class="btn-sm" onclick="cleanNow()">Clean old clips (posted + 14d stale)</button></div></header>
 <main>
 <h2>Best clips (highest virality first)</h2>
 {'<div class="clips">' + ''.join(clip_html) + '</div>' if clip_html else '<div class="empty">no clips yet: run <code>clipcutter track</code></div>'}
 <h2>Creators</h2><div class="creators">{''.join(cr_html) or '<div class="empty">add one: clipcutter add &lt;channel url&gt;</div>'}</div>
 <h2>Videos</h2><table><tr><th>status</th><th>creator</th><th>video</th><th>length</th><th>clips</th><th>updated</th></tr>{''.join(rows)}</table>
-</main><script>{JS}</script></body></html>"""
+</main>
+
+<div id="pubModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:999;align-items:center;justify-content:center;">
+  <div style="background:#15151d;border:1px solid #262633;border-radius:14px;padding:18px;width:420px;max-width:92vw;">
+    <h3 style="margin:0 0 10px;">Publish clip</h3>
+    <label style="display:block;font-size:12px;color:#8b8b9a;margin:8px 0 2px;">Platforms</label>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;">
+      <label><input type="checkbox" name="platform" value="youtube" checked> YouTube</label>
+      <label><input type="checkbox" name="platform" value="tiktok"> TikTok</label>
+      <label><input type="checkbox" name="platform" value="instagram"> Instagram</label>
+    </div>
+    <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Title</label>
+    <input id="pubTitle" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;">
+    <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Description</label>
+    <textarea id="pubDesc" rows="3" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;"></textarea>
+    <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Privacy</label>
+    <select id="pubPrivacy" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;">
+      <option value="unlisted">Unlisted</option>
+      <option value="private">Private</option>
+      <option value="public">Public</option>
+    </select>
+    <label style="display:flex;gap:6px;align-items:center;margin-top:12px;font-size:13px;">
+      <input id="pubDelete" type="checkbox" checked> Delete local file after posting
+    </label>
+    <div id="pubStatus" style="font-size:12px;color:#8b8b9a;margin-top:10px;"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">
+      <button class="btn-sm" onclick="closePublish()">Cancel</button>
+      <button id="pubGo" class="apply" onclick="submitPublish()">Publish</button>
+    </div>
+  </div>
+</div>
+
+<script>{JS}</script></body></html>"""
     page.write_text(body, encoding="utf-8")
     return page.resolve()
 
@@ -1317,6 +1422,31 @@ def serve_dashboard(
     out_root = Path(cfg["output_dir"]).resolve()
     build(cfg, con, creators)
 
+    # --- automatic cleanup: posted clips + 14-day stale clips ---
+    try:
+        _stats = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=14)
+        if _stats.get("deleted_files"):
+            print(f"[cleanup] startup deleted {_stats}", flush=True)
+            build(cfg, con, creators)
+    except Exception as _e:
+        print(f"[cleanup] startup error: {_e}", file=sys.stderr, flush=True)
+
+    def _cleanup_loop():
+        while True:
+            time.sleep(6 * 3600)
+            try:
+                _s = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=14)
+                if _s.get("deleted_files"):
+                    print(f"[cleanup] deleted {_s}", flush=True)
+                    try:
+                        build(cfg, con, creators)
+                    except Exception:
+                        pass
+            except Exception as _e:
+                print(f"[cleanup] error: {_e}", file=sys.stderr, flush=True)
+
+    threading.Thread(target=_cleanup_loop, daemon=True).start()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -1331,11 +1461,42 @@ def serve_dashboard(
 
         def do_GET(self):
             parsed = urlparse(self.path)
+
+            if parsed.path == "/api/download":
+                qs = urllib.parse.parse_qs(parsed.query)
+                out_dir_s = qs.get("out_dir", [""])[0]
+                file_s = qs.get("file", [""])[0]
+                if not out_dir_s or not file_s:
+                    self.send_error(400)
+                    return
+                out_dir_p = Path(out_dir_s).resolve()
+                target_file = (out_dir_p / file_s).resolve()
+                if not target_file.exists() or not target_file.is_file():
+                    self.send_error(404)
+                    return
+                if not target_file.is_relative_to(out_root):
+                    self.send_error(403)
+                    return
+                try:
+                    cleanup_mod.touch_clip(out_dir_p, file_s)
+                except Exception:
+                    pass
+                data = target_file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Disposition", 'attachment; filename="' + target_file.name + '"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
             rel = unquote(parsed.path).lstrip("/")
             if rel in ("", "dashboard.html", "dashboard"):
-                target = out_root / "dashboard.html"
-                if not target.exists():
+                try:
                     build(cfg, con, creators)
+                except Exception:
+                    pass
+                target = out_root / "dashboard.html"
             else:
                 target = (out_root / rel).resolve()
                 if not target.is_relative_to(out_root):
@@ -1357,11 +1518,83 @@ def serve_dashboard(
 
         def do_POST(self):
             parsed = urlparse(self.path)
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+
+            if parsed.path == "/api/cleanup":
+                try:
+                    stats = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=14)
+                    try:
+                        build(cfg, con, creators)
+                    except Exception:
+                        pass
+                    self._send_json(200, {"ok": True, **stats})
+                except Exception as e:
+                    self._send_json(500, {"ok": False, "error": str(e)})
+                return
+
+            if parsed.path == "/api/publish":
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": f"bad request: {e}"})
+                    return
+                try:
+                    out_dir = Path(payload["out_dir"]).resolve()
+                    file = payload["file"]
+                    platforms = payload.get("platforms") or ["youtube"]
+                    title = payload.get("title") or ""
+                    description = payload.get("description") or ""
+                    tags = payload.get("tags") or []
+                    privacy = payload.get("privacy") or "unlisted"
+                    delete_after = bool(payload.get("delete_after", True))
+                    mp4 = out_dir / file
+                    if not mp4.exists():
+                        self._send_json(404, {"ok": False, "error": "clip file not found"})
+                        return
+
+                    results = []
+                    errors = []
+                    posted_platforms = []
+                    for plat in platforms:
+                        try:
+                            res = publish_mod.publish_clip(
+                                plat, mp4, title=title, description=description,
+                                tags=tags, privacy=privacy,
+                            )
+                            results.append(res)
+                            posted_platforms.append(plat)
+                        except Exception as e:
+                            errors.append({"platform": plat, "error": str(e)})
+
+                    if posted_platforms:
+                        cleanup_mod.mark_posted(out_dir, file, posted_platforms)
+
+                    deleted = False
+                    if delete_after and not errors and posted_platforms:
+                        cleanup_mod.delete_clip_files(out_dir, file)
+                        deleted = True
+
+                    try:
+                        build(cfg, con, creators)
+                    except Exception:
+                        pass
+
+                    self._send_json(200, {
+                        "ok": not errors,
+                        "results": results,
+                        "errors": errors,
+                        "deleted": deleted,
+                    })
+                except Exception as e:
+                    print(f"[dashboard] publish error: {e}", file=sys.stderr, flush=True)
+                    self._send_json(500, {"ok": False, "error": str(e)})
+                return
+
             if parsed.path != "/api/trim":
                 self.send_error(404)
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length)
+
             try:
                 payload = json.loads(raw.decode("utf-8"))
                 out_dir = payload["out_dir"]
