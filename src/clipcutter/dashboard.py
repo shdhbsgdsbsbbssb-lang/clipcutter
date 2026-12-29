@@ -269,7 +269,6 @@ def _load_full_words(out_dir: Path, clip: dict) -> list[dict]:
         detail = _load_clip_detail(out_dir, f)
         words = _words_from_obj(detail)
         if words:
-            # Reject words that are clearly out of range (e.g. 0-based or double-offset)
             if start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words):
                 pass
             else:
@@ -334,7 +333,6 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
     out_root = Path(cfg.get("output_dir", "output")).resolve()
     repo_root = out_root.parent
 
-    # 1) Explicit path in metadata (handles relative paths like .work\downloads\...)
     for key in ("video", "source_path", "video_path", "local_file", "source", "input"):
         val = meta.get(key)
         if val:
@@ -342,13 +340,11 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
             if resolved and resolved.exists():
                 return resolved
 
-    # 2) Common filenames inside out_dir
     for name in ("source.mp4", "video.mp4", "input.mp4", "original.mp4", "src.mp4", "download.mp4"):
         p = out_dir / name
         if p.exists() and p.stat().st_size > 0:
             return p.resolve()
 
-    # 3) Search repo .work/downloads by matching normalized slug
     downloads_dirs = [
         repo_root / ".work" / "downloads",
         Path(cfg.get("cache_dir", "")) if cfg.get("cache_dir") else None,
@@ -371,7 +367,6 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
             matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
             return matches[0].resolve()
 
-    # 4) Fallback: any mp4 in out_dir that isn't a clip
     for p in out_dir.glob("*.mp4"):
         if "clip_" not in p.name.lower() and p.name.lower() not in ("source.mp4", "video.mp4"):
             return p.resolve()
@@ -386,8 +381,6 @@ def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: floa
                        new_words: list[dict], lang: str | None = None) -> None:
     """Update index.json and clip_XX.json with new timestamps/words/lang."""
     transcript = " ".join(w["w"] for w in new_words).strip() if new_words else None
-
-    # Validate words overlap the clip window before saving
     valid_words = [w for w in new_words if w["e"] > new_start - 0.5 and w["s"] < new_end + 0.5]
 
     idx_path = out_dir / "index.json"
@@ -457,21 +450,23 @@ def _transcribe_segment(cfg: dict, video: Path, start: float, end: float,
         return []
 
     model = cfg.get("whisper_model") or "mlx-community/whisper-large-v3-turbo"
-    try:
-        words = analyze.transcribe_window(
-            pcm, 0.0, float(len(pcm)) / 16000.0,
-            model,
-            whisper_lang,
-        )
-    except Exception as e:
-        print(f"[dashboard] transcribe failed ({model}, lang={whisper_lang}): {e}", file=sys.stderr)
-        return []
+    words = []
+    for try_model in (model, "small", "base"):
+        try:
+            words = analyze.transcribe_window(
+                pcm, 0.0, float(len(pcm)) / 16000.0,
+                try_model,
+                whisper_lang,
+            )
+            if words:
+                break
+        except Exception as e:
+            print(f"[dashboard] transcribe failed ({try_model}, lang={whisper_lang}): {e}", file=sys.stderr)
 
     out = []
     if not words:
         return out
 
-    # Detect whether timestamps look already absolute or relative to pcm start
     first_s = None
     for w in words:
         nw = _normalize_word(w)
@@ -582,31 +577,31 @@ def _prepare_words_for_language(
     """Return (words, effective_lang) for the requested subtitle language."""
     lang = (lang or "original").strip().lower()
 
+    def _fallback():
+        return [w for w in existing_words if w["e"] > new_start - 0.5 and w["s"] < new_end + 0.5]
+
     if lang == "hinglish":
         from . import translit
         base = _transcribe_segment(cfg, source_video, new_start, new_end, cfg.get("language") or None)
         if not base:
-            base = [w for w in existing_words if new_start <= w["s"] < new_end]
+            base = _fallback()
         return [{**w, "w": translit.hinglish(w["w"])} for w in base], "hinglish"
 
     if lang == "original":
         base = _transcribe_segment(cfg, source_video, new_start, new_end, cfg.get("language") or None)
         if not base:
-            base = [w for w in existing_words if new_start <= w["s"] < new_end]
+            base = _fallback()
         return base, "original"
 
-    # Specific ISO code (e.g. en, de, es, fr, ja...)
     if lang == "en":
-        # Force Whisper to English so English audio isn't misdetected as German
         base = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
         if base:
             return base, "en"
-        fallback = [w for w in existing_words if new_start <= w["s"] < new_end]
+        fallback = _fallback()
         if fallback:
             return _translate_words(fallback, "en"), "en"
         return [], "en"
 
-    # Non-English target language: transcribe spoken language first, then translate captions
     spoken = _transcribe_segment(cfg, source_video, new_start, new_end, None)
     if spoken:
         translated = _translate_words(spoken, lang)
@@ -614,7 +609,7 @@ def _prepare_words_for_language(
             return translated, lang
         return spoken, lang
 
-    fallback = [w for w in existing_words if new_start <= w["s"] < new_end]
+    fallback = _fallback()
     if fallback:
         return _translate_words(fallback, lang), lang
     return [], lang
@@ -687,6 +682,13 @@ def trim_clip(
         lang=lang,
     )
 
+    if not new_words:
+        raise RuntimeError(
+            "No caption words available for this clip. "
+            "Re-transcription failed (check PowerShell stderr) or clip_XX.json words were previously wiped. "
+            "Regenerate this video once with `clipcutter serve` or select 'Original' to reuse existing words."
+        )
+
     detail = _load_clip_detail(out_dir_p, file)
     updated_clip = dict(clip)
     for k, v in detail.items():
@@ -695,9 +697,8 @@ def trim_clip(
 
     updated_clip["start"] = round(new_start, 2)
     updated_clip["end"] = round(new_end, 2)
-    if new_words:
-        updated_clip["words"] = new_words
-        updated_clip["transcript"] = " ".join(w["w"] for w in new_words).strip()
+    updated_clip["words"] = new_words
+    updated_clip["transcript"] = " ".join(w["w"] for w in new_words).strip()
 
     peak_val = _safe_float(updated_clip.get("peak"), 0.0)
     if peak_val <= 0:
@@ -717,10 +718,8 @@ def trim_clip(
     work_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir_p / file
 
-    # Build a safe render config: keep real config, force captions enabled,
-    # and avoid hinglish transliteration since we already prepared the words.
-    render_cfg = dict(cfg)
-    cap = dict(cfg.get("captions") or {})
+    render_cfg = copy.deepcopy(cfg)
+    cap = dict(render_cfg.get("captions") or {})
     cap["enabled"] = True
     cap.setdefault("words_per_chunk", 5)
     cap.setdefault("size", 88)
@@ -731,8 +730,24 @@ def trim_clip(
     render_cfg["captions"] = cap
     render_cfg.setdefault("style", "genz")
     render_cfg.setdefault("header", True)
-    render_cfg.setdefault("layout", "blur")
-    render_cfg.setdefault("hook", {"zoom": 1.15, "boom": True, "text": True})
+    if updated_clip.get("layout"):
+        render_cfg["layout"] = updated_clip["layout"]
+    else:
+        render_cfg.setdefault("layout", "blur")
+    if updated_clip.get("facecam"):
+        render_cfg["facecam"] = updated_clip["facecam"]
+
+    hook_cfg = {"zoom": 1.15, "boom": True, "text": True}
+    hook_cfg.update(cfg.get("hook") or {})
+    render_cfg["hook"] = hook_cfg
+
+    render_cfg["video"] = {
+        "width": 1080,
+        "height": 1920,
+        "fps": 30,
+        "bitrate": "6M",
+        **(cfg.get("video") or {}),
+    }
 
     render_mod.render(
         clip=updated_clip,
@@ -952,7 +967,6 @@ def _load_cfg_and_con():
     try:
         from . import config as cfgmod
 
-        # 1) Try common loader functions
         for fn in ("load", "load_config", "get_config", "get", "current", "config"):
             f = getattr(cfgmod, fn, None)
             if callable(f):
@@ -964,7 +978,6 @@ def _load_cfg_and_con():
                 except Exception:
                     pass
 
-        # 2) Try common module-level config dicts
         if cfg is None:
             for attr in ("CFG", "CONFIG", "DEFAULTS", "DEFAULT", "BASE", "BASE_CONFIG", "SETTINGS"):
                 val = getattr(cfgmod, attr, None)
@@ -974,7 +987,6 @@ def _load_cfg_and_con():
     except Exception:
         pass
 
-    # 3) Try JSON files if module config wasn't found
     if cfg is None:
         candidates = [
             Path("config.json"),
@@ -996,7 +1008,6 @@ def _load_cfg_and_con():
                 except Exception:
                     pass
 
-    # 4) Final fallback with full defaults so render() never loses captions
     if cfg is None:
         cfg = {
             "output_dir": str(Path("output").resolve()),
