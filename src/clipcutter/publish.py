@@ -43,8 +43,12 @@ def publish_youtube(
         "--visibility", privacy,
         "--timeout", "90000",
     ]
+    # NOTE: youtube-uploader-extra does not support --tags; omit it.
+    # If hashtags exist and aren't already in the description, append them there.
     if tags:
-        cmd.extend(["--tags", ",".join(tags)])
+        extra = " ".join(t for t in tags if t and t not in (description or ""))
+        if extra:
+            cmd[cmd.index("--description") + 1] = (description + " " + extra)[:5000].strip()
 
     if platform.system() == "Windows":
         cmd = ["cmd", "/c", *cmd]
@@ -91,7 +95,6 @@ def publish_youtube(
                 if fin_res.returncode != 0:
                     err = (fin_res.stderr or fin_res.stdout or "draft_finisher failed").strip()
                     raise RuntimeError(f"Draft finisher failed: {err[-500:]}")
-                # Let Chrome release the profile lock before the next clip
                 time.sleep(2.0)
                 return {"platform": "youtube", "id": "draft_done", "url": "draft_done", "status": "published"}
             else:
