@@ -1,4 +1,7 @@
-"""Background worker: publish YouTube Studio drafts once checks finish."""
+"""Background worker: publish YouTube Studio drafts once checks finish.
+
+Handles both the Videos tab and the Shorts tab (vertical clips land in Shorts).
+"""
 from __future__ import annotations
 
 import argparse
@@ -9,79 +12,200 @@ import time
 from playwright.sync_api import sync_playwright
 
 PROFILE_DIR = r"C:\Users\kaisc\yt-auto"
-CHECKS_DEADLINE = 420  # seconds to wait for "Checks complete"
-RETRY_INTERVAL = 25    # seconds between save attempts while checks run
+CHECKS_DEADLINE = 420   # seconds to wait for "Checks complete"
+RETRY_INTERVAL = 25     # seconds between publish attempts while checks run
 
 
 def _log(msg: str) -> None:
     print(f"[draft_finisher] {msg}", flush=True)
 
 
-def _wait_for_checks(page) -> bool:
-    """Wait until the checks panel says complete, or timeout."""
-    deadline = time.time() + CHECKS_DEADLINE
-    while time.time() < deadline:
-        body = page.inner_text("body", timeout=5000)
-        if re.search(r"Checks complete", body, re.I) or re.search(r"No issues found", body, re.I):
-            _log("checks complete")
-            return True
-        if re.search(r"Copyright issue|Community Guidelines", body, re.I):
-            _log("checks report an issue; proceeding anyway")
-            return True
-        page.wait_for_timeout(5000)
-    _log("checks timed out; proceeding anyway")
-    return False
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
 
 
-def _dismiss_still_checking(page) -> bool:
-    """If the 'We're still checking your content' dialog appears, click Got it."""
+def _open_content(page) -> None:
+    """Navigate to the Content page."""
+    page.goto("https://studio.youtube.com/", wait_until="domcontentloaded")
+    page.wait_for_timeout(4000)
+    for sel in (
+        'a[href*="/videos"]',
+        'ytcp-navigation-item:has-text("Content")',
+        'a:has-text("Content")',
+        'tp-yt-paper-item:has-text("Content")',
+    ):
+        try:
+            page.locator(sel).first.click(timeout=5000)
+            page.wait_for_timeout(3500)
+            return
+        except Exception:
+            continue
+    _log("could not find Content nav; staying on home")
+
+
+def _click_tab(page, name: str) -> bool:
+    """Click a top tab in Content: Videos, Shorts, Live, etc."""
     try:
-        got_it = page.get_by_role("button", name=re.compile("^Got it$", re.I)).last
-        if got_it.count() and got_it.is_visible():
-            got_it.click(timeout=5000)
-            _log("dismissed 'still checking' dialog (Got it)")
+        tab = page.get_by_role("tab", name=re.compile(rf"^{name}$", re.I)).first
+        if tab.count() and tab.is_visible():
+            tab.click(timeout=5000)
+            page.wait_for_timeout(3000)
+            _log(f"opened {name} tab")
             return True
     except Exception:
         pass
+    # Fallback: text-based click
+    try:
+        page.locator(f'ytcp-tab:has-text("{name}"), tp-yt-paper-tab:has-text("{name}")').first.click(timeout=5000)
+        page.wait_for_timeout(3000)
+        _log(f"opened {name} tab (fallback)")
+        return True
+    except Exception:
+        return False
+
+
+def _find_row(page, title_substring: str):
+    """Find a ytcp-video-row whose text matches the title."""
+    needle = _norm(title_substring)[:20]
+    rows = page.locator("ytcp-video-row")
+    n = rows.count()
+    if n == 0:
+        return None
+    for i in range(n):
+        row = rows.nth(i)
+        try:
+            txt = row.inner_text(timeout=2000)
+        except Exception:
+            continue
+        if needle and needle in _norm(txt):
+            return row
+    return None
+
+
+def _open_row_editor(page, row) -> bool:
+    """Click into the video's editor from the list row."""
+    for sel in (
+        "a#video-title",
+        "#video-title",
+        "a#video-title-link",
+        "yt-formatted-string#video-title",
+    ):
+        try:
+            el = row.locator(sel).first
+            if el.count():
+                el.click(timeout=5000)
+                page.wait_for_timeout(4000)
+                return True
+        except Exception:
+            continue
+    try:
+        row.click(timeout=5000)
+        page.wait_for_timeout(4000)
+        return True
+    except Exception:
+        return False
+
+
+def _wait_for_checks(page) -> bool:
+    deadline = time.time() + CHECKS_DEADLINE
+    while time.time() < deadline:
+        try:
+            body = page.inner_text("body", timeout=5000)
+        except Exception:
+            body = ""
+        if re.search(r"Checks complete|No issues found", body, re.I):
+            _log("checks complete")
+            return True
+        if re.search(r"Copyright issue|Community Guidelines", body, re.I):
+            _log("checks flagged an issue")
+            return True
+        page.wait_for_timeout(5000)
+    _log("checks timed out; proceeding")
     return False
 
 
-def _click_publish_until_done(page, max_attempts: int = 20) -> bool:
-    """Click Publish/Save, handling still-checking dialogs and retries."""
+def _set_visibility(page, privacy: str) -> None:
+    label = {"unlisted": "Unlisted", "public": "Public", "private": "Private"}.get(privacy, "Unlisted")
+    try:
+        page.get_by_text(re.compile(r"Visibility", re.I)).first.click(timeout=5000)
+        page.wait_for_timeout(1500)
+        page.get_by_text(label, exact=True).first.click(timeout=5000)
+        page.wait_for_timeout(800)
+        done = page.get_by_role("button", name=re.compile(r"^(Done|Save)$", re.I)).last
+        if done.count():
+            done.click(timeout=5000)
+        page.wait_for_timeout(1200)
+        _log(f"visibility set to {label}")
+    except Exception as e:
+        _log(f"visibility step skipped: {e}")
+
+
+def _dismiss_still_checking(page) -> bool:
+    for name in ("^Got it$", "^OK$", "^Close$"):
+        try:
+            btn = page.get_by_role("button", name=re.compile(name, re.I)).last
+            if btn.count() and btn.is_visible():
+                btn.click(timeout=5000)
+                _log("dismissed still-checking dialog")
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _click_publish_until_done(page, max_attempts: int = 15) -> bool:
     for attempt in range(max_attempts):
-        publish_btn = page.get_by_role("button", name=re.compile(r"^(Publish|Save)$", re.I)).last
-        if publish_btn.count() == 0:
+        btn = page.get_by_role("button", name=re.compile(r"^(Publish|Save)$", re.I)).last
+        if btn.count() == 0:
             _log("no Publish/Save button found")
             return False
-
-        # Wait for button to be clickable
         try:
-            publish_btn.wait_for(state="visible", timeout=10000)
-        except Exception:
-            pass
-
-        try:
-            publish_btn.click(timeout=10000)
+            btn.wait_for(state="visible", timeout=10000)
+            btn.click(timeout=10000)
             _log(f"clicked Publish (attempt {attempt + 1})")
         except Exception as e:
             _log(f"click failed: {e}")
 
         page.wait_for_timeout(3000)
 
-        # If the still-checking dialog appeared, dismiss it and retry
+        # If a still-checking dialog popped, dismiss and retry later
         if _dismiss_still_checking(page):
             page.wait_for_timeout(RETRY_INTERVAL * 1000)
             continue
 
-        # Check if we're back on the content list (published) or still in editor
-        body = page.inner_text("body", timeout=5000)
-        if re.search(r"Drafts", body, re.I) and re.search(r"Content", body, re.I):
-            _log("back on content list; draft may still be present")
-            # Check if the draft row is still there by title
-            return True
+        # Sometimes a confirmation modal appears with another "Publish"
+        try:
+            confirm = page.get_by_role("button", name=re.compile(r"^Publish$", re.I)).last
+            if confirm.count() and confirm.is_visible():
+                confirm.click(timeout=5000)
+                _log("clicked confirmation Publish")
+                page.wait_for_timeout(2000)
+        except Exception:
+            pass
 
-        page.wait_for_timeout(RETRY_INTERVAL * 1000)
+        page.wait_for_timeout(3000)
+        return True
+    return False
 
+
+def _verify_published(page, title_substring: str) -> bool:
+    """Return True if no draft-like row matches the title anymore."""
+    _open_content(page)
+    # Look in Shorts then Videos; if a row still shows 'Draft', it's not published
+    for tab in ("Shorts", "Videos"):
+        _click_tab(page, tab)
+        row = _find_row(page, title_substring)
+        if row is None:
+            continue
+        try:
+            txt = row.inner_text(timeout=2000)
+        except Exception:
+            txt = ""
+        if re.search(r"\bDraft\b", txt, re.I):
+            _log(f"still draft in {tab} tab")
+            return False
+        _log(f"row found in {tab} tab and not marked Draft")
+        return True
     return False
 
 
@@ -96,90 +220,57 @@ def finish_drafts(title_substring: str, privacy: str = "unlisted", max_minutes: 
             args=["--disable-blink-features=AutomationControlled"],
         )
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto("https://studio.youtube.com/", wait_until="domcontentloaded")
-        page.wait_for_timeout(4000)
+        _open_content(page)
 
-        # Go to Content
-        try:
-            page.get_by_role("link", name=re.compile("Content", re.I)).first.click(timeout=10000)
-        except Exception:
-            page.get_by_text("Content", exact=True).first.click(timeout=10000)
-        page.wait_for_timeout(3000)
-
-        # Click Drafts filter
-        try:
-            page.get_by_role("tab", name=re.compile("Drafts", re.I)).first.click(timeout=10000)
-        except Exception:
-            page.locator("ytcp-chip").filter(has_text=re.compile("Drafts", re.I)).first.click(timeout=10000)
-        page.wait_for_timeout(3000)
-
+        found_any = False
         while time.time() < deadline:
-            rows = page.locator("ytcp-video-row")
-            count = rows.count()
-            if count == 0:
-                _log("no drafts left")
-                break
-
             target_row = None
-            for i in range(count):
-                row = rows.nth(i)
-                text = row.inner_text(timeout=2000)
-                if not title_substring or title_substring[:30].lower() in text.lower():
-                    target_row = row
+            target_tab = None
+
+            # Prefer Shorts tab first (vertical clips)
+            for tab in ("Shorts", "Videos"):
+                _click_tab(page, tab)
+                target_row = _find_row(page, title_substring)
+                if target_row is not None:
+                    target_tab = tab
                     break
 
             if target_row is None:
-                _log("no matching draft found; exiting")
+                if not found_any:
+                    _log("no matching row found in Shorts or Videos; dumping visible rows for debug")
+                    try:
+                        for i in range(page.locator("ytcp-video-row").count()):
+                            t = page.locator("ytcp-video-row").nth(i).inner_text(timeout=2000)
+                            _log(f"row[{i}]: {t[:120]!r}")
+                    except Exception:
+                        pass
+                else:
+                    _log("row no longer present; nothing to publish")
                 break
 
-            _log(f"opening draft matching: {title_substring[:40]}")
-            try:
-                target_row.locator("a#video-title, #video-title").first.click(timeout=5000)
-            except Exception:
-                target_row.click(timeout=5000)
-            page.wait_for_timeout(4000)
-
-            # Wait for checks to complete before clicking anything
-            _wait_for_checks(page)
-
-            # Set visibility
-            try:
-                vis_btn = page.get_by_text(re.compile("Visibility", re.I)).first
-                vis_btn.click(timeout=5000)
-                page.wait_for_timeout(1500)
-                label = {"unlisted": "Unlisted", "public": "Public", "private": "Private"}.get(privacy, "Unlisted")
-                page.get_by_text(label, exact=True).first.click(timeout=5000)
-                page.wait_for_timeout(800)
-                done = page.get_by_role("button", name=re.compile("^(Done|Save)$", re.I)).last
-                if done.count():
-                    done.click(timeout=5000)
-                page.wait_for_timeout(1500)
-            except Exception as e:
-                _log(f"visibility step skipped: {e}")
-
-            # Publish with retry/dialog handling
-            ok = _click_publish_until_done(page)
-            if ok:
-                _log("publish attempts finished")
-
-            page.wait_for_timeout(5000)
-
-            # Verify: go back to drafts and see if the row is gone
-            page.goto("https://studio.youtube.com/channel/UC/videos/upload", wait_until="domcontentloaded")
-            page.wait_for_timeout(4000)
-            rows = page.locator("ytcp-video-row")
-            still_draft = False
-            for i in range(rows.count()):
-                text = rows.nth(i).inner_text(timeout=2000)
-                if title_substring[:30].lower() in text.lower():
-                    still_draft = True
-                    break
-            if still_draft:
-                _log("video is still a draft; will retry")
+            found_any = True
+            _log(f"found row in {target_tab} tab")
+            if not _open_row_editor(page, target_row):
+                _log("could not open editor; retrying later")
+                page.wait_for_timeout(RETRY_INTERVAL * 1000)
                 continue
-            else:
-                _log("video no longer a draft ✓")
+
+            _wait_for_checks(page)
+            _set_visibility(page, privacy)
+
+            ok = _click_publish_until_done(page)
+            if not ok:
+                _log("publish attempts did not succeed; retrying later")
+                page.wait_for_timeout(RETRY_INTERVAL * 1000)
+                continue
+
+            page.wait_for_timeout(6000)
+
+            if _verify_published(page, title_substring):
+                _log("video is no longer a draft ✓")
                 break
+            _log("still showing as draft; will retry")
+            page.wait_for_timeout(RETRY_INTERVAL * 1000)
 
         ctx.close()
 
