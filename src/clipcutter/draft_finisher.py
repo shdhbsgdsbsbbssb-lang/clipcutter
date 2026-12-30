@@ -1,6 +1,9 @@
-"""Background worker: publish YouTube Studio drafts once checks finish.
+"""Background worker: publish YouTube Studio drafts by clicking Next/Save/Publish
+until the editor closes. Works for both Shorts and Videos tabs.
 
-Operates inside the ytcp-uploads-dialog modal instead of the page behind it.
+No assumptions about which dialog element the editor uses (Shorts drafts open
+as a full-page editor, Videos drafts open in a dialog — the click-through loop
+handles both).
 """
 from __future__ import annotations
 
@@ -12,10 +15,9 @@ import time
 from playwright.sync_api import sync_playwright
 
 PROFILE_DIR = r"C:\Users\kaisc\yt-auto"
-CHECKS_DEADLINE = 420
 RETRY_INTERVAL = 25
+MAX_TOTAL_MINUTES = 45
 ROW_SELECTOR = "ytcp-video-row, ytcp-video-row-model, ytcp-shorts-row"
-DIALOG_SELECTOR = "ytcp-uploads-dialog"
 
 
 def _log(msg: str) -> None:
@@ -102,25 +104,18 @@ def _find_row(page, title_substring: str):
         return None
     for i in range(rows.count()):
         row = rows.nth(i)
-        if not needle:
-            return row
         try:
-            if needle in _norm(row.inner_text(timeout=2000)):
-                return row
+            txt = row.inner_text(timeout=2000)
         except Exception:
             continue
+        if not needle:
+            return row
+        if needle in _norm(txt):
+            return row
     return None
 
 
-def _open_row_editor(page, row) -> bool:
-    # Close any leftover dialog first
-    try:
-        if page.locator(DIALOG_SELECTOR).count() and page.locator(DIALOG_SELECTOR).first.is_visible():
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(1500)
-    except Exception:
-        pass
-
+def _click_row(page, row) -> bool:
     for sel in (
         "a#video-title",
         "#video-title",
@@ -131,147 +126,123 @@ def _open_row_editor(page, row) -> bool:
             el = row.locator(sel).first
             if el.count():
                 el.click(timeout=5000)
-                break
-        except Exception:
-            continue
-    else:
-        try:
-            row.click(timeout=5000)
-        except Exception:
-            return False
-
-    try:
-        page.locator(DIALOG_SELECTOR).first.wait_for(state="visible", timeout=15000)
-        page.wait_for_timeout(2000)
-        return True
-    except Exception:
-        _log("uploads dialog did not open")
-        return False
-
-
-def _wait_for_checks(page, dialog) -> bool:
-    deadline = time.time() + CHECKS_DEADLINE
-    while time.time() < deadline:
-        try:
-            body = dialog.inner_text(timeout=5000)
-        except Exception:
-            body = ""
-        if re.search(r"Checks complete|No issues found", body, re.I):
-            _log("checks complete")
-            return True
-        if re.search(r"Copyright issue|Community Guidelines", body, re.I):
-            _log("checks flagged an issue")
-            return True
-        page.wait_for_timeout(5000)
-    _log("checks timed out; proceeding")
-    return True
-
-
-def _click_visibility_step(dialog) -> bool:
-    selectors = (
-        '#visibility-tab',
-        'tp-yt-paper-tab:has-text("Visibility")',
-        'ytcp-uploads-dialog [role="tab"]:has-text("Visibility")',
-        'ytcp-uploads-dialog ytcp-tab:has-text("Visibility")',
-        'ytcp-uploads-dialog :text-is("Visibility")',
-    )
-    for sel in selectors:
-        try:
-            el = dialog.locator(sel).first
-            if el.count() and el.is_visible():
-                el.click(timeout=5000)
-                _log("opened Visibility step inside dialog")
                 return True
         except Exception:
             continue
-    _log("could not find Visibility step inside dialog")
-    return False
+    try:
+        row.click(timeout=5000)
+        return True
+    except Exception:
+        return False
 
 
-def _set_visibility_in_dialog(page, dialog, privacy: str) -> None:
-    label = {"unlisted": "Unlisted", "public": "Public", "private": "Private"}.get(privacy, "Unlisted")
+def _editor_visible(page) -> bool:
+    """True if we look like we're inside some editor (dialog or full-page /edit)."""
+    try:
+        if "/video/" in page.url and "/edit" in page.url:
+            return True
+        for sel in (
+            "ytcp-uploads-dialog",
+            "ytcp-video-details-dialog",
+            "[role='dialog']",
+            "ytcp-video-editor",
+        ):
+            loc = page.locator(sel)
+            for i in range(loc.count()):
+                try:
+                    if loc.nth(i).is_visible():
+                        return True
+                except Exception:
+                    continue
+        return False
+    except Exception:
+        return False
 
-    if not _click_visibility_step(dialog):
-        # fallback: maybe the Visibility section is already visible
-        pass
 
-    page.wait_for_timeout(1500)
-
-    radio_selectors = (
-        f'tp-yt-paper-radio-button:has-text("{label}")',
-        f'ytcp-radio-button:has-text("{label}")',
-        f'[role="radio"]:has-text("{label}")',
-        f'label:has-text("{label}")',
-    )
-    clicked = False
-    for sel in radio_selectors:
+def _dismiss_blocking_dialogs(page) -> None:
+    """Dismiss 'still checking' / 'are you sure' modals with Got it/OK if present."""
+    for name in ("^Got it$", "^OK$", "^Close$"):
         try:
-            el = dialog.locator(sel).first
-            if el.count() and el.is_visible():
-                el.click(timeout=5000)
-                clicked = True
-                break
-        except Exception:
-            continue
-
-    if not clicked:
-        try:
-            dialog.get_by_text(label, exact=True).first.click(timeout=5000)
-            clicked = True
+            b = page.get_by_role("button", name=re.compile(name, re.I)).last
+            if b.count() and b.is_visible():
+                b.click(timeout=3000)
+                _log(f"dismissed dialog ({name})")
+                page.wait_for_timeout(1500)
         except Exception:
             pass
 
-    if clicked:
-        _log(f"selected visibility {label}")
-        page.wait_for_timeout(1500)
-    else:
-        _log(f"visibility radio {label!r} not found")
+
+def _click_next_enabled(page) -> str | None:
+    """Find and click the next enabled action button. Returns its label or None."""
+    for label in ("Next", "Save", "Publish", "Done", "Confirm", "Continue"):
+        try:
+            btns = page.get_by_role("button", name=re.compile(rf"^{label}$", re.I))
+            n = btns.count()
+            for i in range(n):
+                b = btns.nth(i)
+                try:
+                    if not b.is_visible():
+                        continue
+                    if b.get_attribute("disabled") is not None:
+                        continue
+                    if b.get_attribute("aria-disabled") == "true":
+                        continue
+                    b.click(timeout=4000)
+                    return label
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return None
 
 
-def _click_publish_in_dialog(page, dialog) -> bool:
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        btn = dialog.get_by_role("button", name=re.compile(r"^(Publish|Save)$", re.I)).last
-        if btn.count():
+def _click_through_editor(page, max_passes: int = 15) -> bool:
+    """Click Next/Save/Publish repeatedly until the editor goes away."""
+    for pass_no in range(1, max_passes + 1):
+        _dismiss_blocking_dialogs(page)
+
+        label = _click_next_enabled(page)
+        if label:
+            _log(f"pass {pass_no}: clicked {label}")
+            page.wait_for_timeout(2500)
+
+            # Some flows show a second confirmation modal titled Publish
             try:
-                btn.wait_for(state="visible", timeout=5000)
-                disabled = btn.get_attribute("disabled")
-                aria_disabled = btn.get_attribute("aria-disabled")
-                if disabled is None and aria_disabled != "true":
-                    btn.click(timeout=10000)
-                    _log("clicked Publish/Save inside dialog")
+                conf = page.get_by_role("button", name=re.compile(r"^Publish$", re.I)).last
+                if conf.count() and conf.is_visible():
+                    conf.click(timeout=4000)
+                    _log("clicked confirmation Publish")
                     page.wait_for_timeout(2500)
-                    # confirmation modal
-                    try:
-                        confirm = page.get_by_role("button", name=re.compile(r"^Publish$", re.I)).last
-                        if confirm.count() and confirm.is_visible():
-                            confirm.click(timeout=5000)
-                            _log("clicked confirmation Publish")
-                            page.wait_for_timeout(2500)
-                    except Exception:
-                        pass
-                    return True
-            except Exception as e:
-                _log(f"publish click failed: {e}")
-        page.wait_for_timeout(2000)
-    _log("no enabled Publish/Save button found in dialog")
-    return False
+            except Exception:
+                pass
+        else:
+            _log(f"pass {pass_no}: no enabled action button found")
+            page.wait_for_timeout(2000)
+
+        if not _editor_visible(page):
+            _log("editor closed ✓")
+            return True
+
+    _log("click-through did not close the editor in time")
+    return not _editor_visible(page)
 
 
-def _verify_published(page, title_substring: str) -> bool:
+def _verify_no_longer_draft(page, title_substring: str) -> bool:
+    """After the editor closes, check Drafts filter in Shorts & Videos tabs."""
     _open_content(page)
     for tab in ("Shorts", "Videos"):
         _click_tab(page, tab)
         _click_drafts_filter(page)
         _wait_rows(page, timeout_ms=8000)
-        if _find_row(page, title_substring) is not None:
+        row = _find_row(page, title_substring)
+        if row is not None:
             _log(f"still present in {tab} Drafts")
             return False
     _log("not present as a draft anymore ✓")
     return True
 
 
-def finish_drafts(title_substring: str, privacy: str = "unlisted", max_minutes: int = 45) -> None:
+def finish_drafts(title_substring: str, privacy: str = "unlisted", max_minutes: int = MAX_TOTAL_MINUTES) -> None:
     deadline = time.time() + max_minutes * 60
 
     with sync_playwright() as p:
@@ -313,39 +284,32 @@ def finish_drafts(title_substring: str, privacy: str = "unlisted", max_minutes: 
             found_any = True
             _log(f"found draft row in {target_tab} tab")
 
-            if not _open_row_editor(page, target_row):
-                _log("could not open editor; retrying later")
+            if not _click_row(page, target_row):
+                _log("could not click row; retrying")
                 page.wait_for_timeout(RETRY_INTERVAL * 1000)
                 continue
 
-            dialog = page.locator(DIALOG_SELECTOR).first
-            _wait_for_checks(page, dialog)
-            _set_visibility_in_dialog(page, dialog, privacy)
+            page.wait_for_timeout(4000)
 
-            ok = _click_publish_in_dialog(page, dialog)
+            if not _editor_visible(page):
+                _log("editor did not open after row click; retrying")
+                page.wait_for_timeout(RETRY_INTERVAL * 1000)
+                continue
+
+            _log("editor opened; clicking through…")
+            ok = _click_through_editor(page)
             if not ok:
-                _log("publish attempts did not succeed; retrying later")
-                try:
-                    page.keyboard.press("Escape")
-                except Exception:
-                    pass
+                _log("click-through failed; retrying later")
                 page.wait_for_timeout(RETRY_INTERVAL * 1000)
                 continue
 
-            # Wait for dialog to close
-            try:
-                dialog.wait_for(state="hidden", timeout=30000)
-                _log("dialog closed")
-            except Exception:
-                _log("dialog did not close in time")
+            page.wait_for_timeout(5000)
 
-            page.wait_for_timeout(6000)
-
-            if _verify_published(page, title_substring):
-                _log("video is no longer a draft ✓")
+            if _verify_no_longer_draft(page, title_substring):
+                _log("video posted ✓")
                 break
 
-            _log("still showing as draft; will retry")
+            _log("still showing as draft; retrying later")
             page.wait_for_timeout(RETRY_INTERVAL * 1000)
 
         ctx.close()
