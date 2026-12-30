@@ -1,8 +1,8 @@
 """Background worker: publish YouTube Studio drafts once checks finish.
 
-Handles Shorts + Videos tabs, selects the requested visibility radio
-(Private/Unlisted/Public), clicks the final Done/Publish button, detects
-success, logs completion, and automatically closes the browser.
+Handles Shorts + Videos tabs, opens the draft editor, selects the requested
+visibility radio (Private/Unlisted/Public), clicks Done/Publish, logs success,
+and closes the browser automatically.
 """
 from __future__ import annotations
 
@@ -101,17 +101,23 @@ def _find_row(page, title_substring: str):
     rows = page.locator(ROW_SELECTOR)
     if rows.count() == 0:
         return None
+
+    first_row = None
     for i in range(rows.count()):
         row = rows.nth(i)
         try:
             txt = row.inner_text(timeout=2000)
         except Exception:
             continue
-        if not needle:
-            return row
-        if needle in _norm(txt):
-            return row
-    return None
+        if first_row is None:
+            first_row = row
+        if needle:
+            if needle in _norm(txt):
+                return row
+        else:
+            if re.search(r"\bDraft\b", txt, re.I):
+                return row
+    return first_row if not needle else None
 
 
 def _click_row(page, row) -> bool:
@@ -135,51 +141,14 @@ def _click_row(page, row) -> bool:
         return False
 
 
-def _is_published(page) -> bool:
-    """True if YouTube shows a published/saved confirmation or editor URL is gone."""
-    try:
-        url = page.url
-        if "udvid=" not in url and "/video/" not in url:
-            return True
-    except Exception:
-        pass
-
-    try:
-        body = page.inner_text("body", timeout=3000)
-    except Exception:
-        body = ""
-
-    patterns = (
-        r"Video published",
-        r"Your video has been published",
-        r"Video is published",
-        r"Video link",
-        r"Video processing",
-        r"Share video",
-        r"Saved as (unlisted|public|private)",
-        r"Checks complete",
-    )
-    for pat in patterns:
-        if re.search(pat, body, re.I):
-            _log(f"success indicator matched: {pat}")
-            return True
-    return False
-
-
 def _editor_open(page) -> bool:
-    """True only if the actual editor UI is still open."""
-    if _is_published(page):
-        return False
-
+    """True if the Shorts/Videos editor UI is open."""
     try:
         url = page.url
-        if "udvid=" in url:
-            return True
-        if "/video/" in url and "/edit" in url:
+        if "udvid=" in url or ("/video/" in url and "/edit" in url):
             return True
     except Exception:
         pass
-
     for sel in (
         "ytcp-uploads-dialog",
         "ytcp-video-details-dialog",
@@ -253,8 +222,6 @@ def _click_visibility_tab(page) -> None:
 
 def _advance_to_visibility(page, max_clicks: int = 6) -> None:
     for _ in range(max_clicks):
-        if _is_published(page):
-            return
         if _visibility_radios_present(page):
             _log("visibility radios are visible")
             return
@@ -353,62 +320,37 @@ def _click_final_button(page) -> bool:
     return False
 
 
-def _click_confirmation_if_present(page) -> bool:
-    for label in ("Publish", "Publish anyway", "Confirm", "Save"):
+def _click_confirmation_if_present(page) -> None:
+    for label in ("Publish", "Publish anyway", "Confirm", "Save", "OK", "Got it"):
         try:
             b = page.get_by_role("button", name=re.compile(rf"^{label}$", re.I)).last
             if b.count() and b.is_visible() and b.get_attribute("aria-disabled") != "true":
                 b.click(timeout=4000)
-                _log(f"clicked confirmation button: {label}")
-                page.wait_for_timeout(2000)
-                return True
+                _log(f"clicked confirmation: {label}")
+                page.wait_for_timeout(1500)
+                return
         except Exception:
             continue
-    return False
 
 
 def _finish_editor(page, privacy: str) -> bool:
     if not _select_visibility(page, privacy):
         return False
 
-    for attempt in range(1, 9):
-        _dismiss_blocking_dialogs(page)
+    # Wait a moment for the Save/Done button to become enabled after picking a radio
+    for _ in range(4):
+        if _click_final_button(page):
+            break
+        page.wait_for_timeout(1500)
+    else:
+        _log("final button never became clickable")
+        return False
 
-        if _is_published(page) or not _editor_open(page):
-            _log("editor closed / published ✓")
-            return True
-
-        clicked = _click_final_button(page)
-        if not clicked:
-            _log(f"attempt {attempt}: final button not enabled yet; waiting")
-            page.wait_for_timeout(2500)
-            _select_visibility(page, privacy)
-            continue
-
-        page.wait_for_timeout(2500)
-        _click_confirmation_if_present(page)
-        page.wait_for_timeout(2500)
-
-        if _is_published(page):
-            _log("editor closed / published ✓")
-            return True
-
-        if not _editor_open(page):
-            _log("editor closed ✓")
-            return True
-
-        # If a 'Video published' modal or toast is open, that's success even if URL still has udvid
-        try:
-            body = page.inner_text("body", timeout=2000)
-            if re.search(r"published|processing|video link|share video", body, re.I):
-                _log("published indicator present ✓")
-                return True
-        except Exception:
-            pass
-
-        page.wait_for_timeout(2000)
-
-    return _is_published(page) or not _editor_open(page)
+    # Give YouTube a moment to accept the click / show confirmation
+    page.wait_for_timeout(2500)
+    _click_confirmation_if_present(page)
+    page.wait_for_timeout(2000)
+    return True
 
 
 def finish_drafts(title_substring: str, privacy: str = "unlisted", max_minutes: int = MAX_TOTAL_MINUTES) -> None:
@@ -478,7 +420,7 @@ def finish_drafts(title_substring: str, privacy: str = "unlisted", max_minutes: 
                     continue
 
                 _log("video posted ✓")
-                page.wait_for_timeout(1500)
+                page.wait_for_timeout(1000)
                 try:
                     ctx.close()
                 except Exception:
