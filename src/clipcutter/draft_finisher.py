@@ -252,7 +252,6 @@ def _advance_to_visibility(page, max_clicks: int = 6) -> None:
 
 
 def _wait_for_checks_if_needed(page, privacy: str) -> None:
-    """Public visibility can be blocked while YouTube checks are still running."""
     if privacy != "public":
         return
     deadline = time.time() + CHECKS_WAIT_SECONDS
@@ -299,7 +298,6 @@ def _select_visibility(page, privacy: str) -> bool:
                 except Exception:
                     pass
 
-                # Try normal click, then force click, then inner radio container
                 try:
                     el.click(timeout=5000)
                 except Exception:
@@ -317,11 +315,9 @@ def _select_visibility(page, privacy: str) -> bool:
                     _log(f"selected visibility radio: {label} (verified)")
                     return True
 
-                # Also check if page text indicates selection or if Done became enabled
                 try:
                     body = page.inner_text("body", timeout=2000)
                     if re.search(rf"{label}.*(Anyone|Everyone|Only you)", body, re.I):
-                        # Radio clicked; check if error banner disappeared
                         if "You need to choose a visibility setting" not in body:
                             _log(f"selected visibility radio: {label} (banner cleared)")
                             return True
@@ -330,7 +326,6 @@ def _select_visibility(page, privacy: str) -> bool:
             except Exception:
                 continue
 
-        # Fallback exact text click
         try:
             txt_el = page.get_by_text(label, exact=True).first
             txt_el.click(timeout=5000, force=True)
