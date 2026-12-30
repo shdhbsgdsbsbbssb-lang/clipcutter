@@ -33,6 +33,13 @@ def publish_youtube(
     """Upload one video via youtube-uploader-extra, then finish draft in background (or wait)."""
     profile = r"C:\Users\kaisc\yt-auto"
 
+    privacy_lower = (privacy or "unlisted").strip().lower()
+    if privacy_lower not in ("public", "unlisted", "private"):
+        privacy_lower = "unlisted"
+    # youtube-uploader-extra matches Title Case (Public / Unlisted / Private);
+    # lowercase falls back to unlisted.
+    privacy_cli = privacy_lower.capitalize()
+
     cmd = [
         "youtube-uploader-extra",
         "upload",
@@ -40,10 +47,10 @@ def publish_youtube(
         "--video", str(video_path),
         "--title", title[:100],
         "--description", description[:5000],
-        "--visibility", privacy,
+        "--visibility", privacy_cli,
         "--timeout", "90000",
     ]
-    # youtube-uploader-extra does not support --tags; merge any hashtags into description.
+    # youtube-uploader-extra does not support --tags; merge hashtags into description.
     if tags:
         extra = " ".join(t for t in tags if t and t not in (description or ""))
         if extra:
@@ -53,6 +60,7 @@ def publish_youtube(
         cmd = ["cmd", "/c", *cmd]
 
     env = _utf8_env()
+    print(f"[publish] youtube upload {video_path.name} visibility={privacy_cli}", flush=True)
 
     with _YT_LOCK:
         result = subprocess.run(
@@ -71,7 +79,6 @@ def publish_youtube(
                 video_id = url.rsplit("=", 1)[-1] if "watch?v=" in url else url.rsplit("/", 1)[-1]
                 return {"platform": "youtube", "id": video_id, "url": url}
 
-        # Any timeout waiting for the link after details/visibility means the draft was created.
         reached_visibility = (
             "Setting visibility" in combined
             or "Advancing to the visibility" in combined
@@ -79,15 +86,14 @@ def publish_youtube(
             or "uploading:" in combined
         )
         if "Timed out waiting for the video link" in combined and reached_visibility:
-            # Give youtube-uploader-extra a moment to release the Chrome profile lock.
             time.sleep(2.0)
             fin_cmd = [
                 sys.executable, "-m", "clipcutter.draft_finisher",
                 "--title", title[:80],
-                "--privacy", privacy,
+                "--privacy", privacy_lower,
             ]
             if wait_finisher:
-                print(f"[publish] waiting for draft_finisher: {title[:50]}", flush=True)
+                print(f"[publish] waiting for draft_finisher ({privacy_lower}): {title[:50]}", flush=True)
                 fin_res = subprocess.run(
                     fin_cmd,
                     capture_output=True,
@@ -125,7 +131,6 @@ def publish_creator_publish(
     description: str,
     tags: list[str] | None = None,
 ) -> dict:
-    """Use the optional `creator-publish` library for TikTok / Instagram / etc."""
     from creator_publish.publish import publish
 
     result = publish(
@@ -148,7 +153,6 @@ def publish_clip(
     privacy: str = "unlisted",
     wait_finisher: bool = False,
 ) -> dict:
-    """Dispatch to the right publisher. Raises on failure."""
     platform = platform.lower().strip()
     if platform == "youtube":
         return publish_youtube(
