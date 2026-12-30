@@ -285,3 +285,20 @@ def english_subs(meta_dir: Path, lang: str | None) -> Path | None:
         return None
     f = next(iter(sorted(meta_dir.glob("meta.en.json3"))), None)
     return f
+
+# ---------------------------------------------------------------------------
+# Force video+audio downloads so Twitch/YouTube never save audio-only files
+# (prevents later ffmpeg error: "[0:v] matches no streams").
+# ---------------------------------------------------------------------------
+try:
+    _clipcutter_orig_ydl_opts = _ydl_opts  # type: ignore[name-defined]
+
+    def _ydl_opts(*args, **kwargs):  # type: ignore[misc]
+        kwargs.pop("format", None)
+        opts = _clipcutter_orig_ydl_opts(*args, **kwargs)
+        if isinstance(opts, dict):
+            opts["format"] = "bv*+ba/b"
+            opts["merge_output_format"] = "mp4"
+        return opts
+except NameError:
+    pass
