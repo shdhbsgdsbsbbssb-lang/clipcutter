@@ -25,6 +25,12 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+try:
     import numpy as np
 except Exception:
     np = None
@@ -55,6 +61,7 @@ th{color:var(--mut);font-weight:500;font-size:12px}td a{color:var(--txt)}
 .batch-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0 4px;padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:12px}
 .batch-bar .info{font-size:13px;color:var(--mut)}
 #batchStatus{display:none;margin-top:10px;padding:10px 14px;background:var(--card);border:1px solid var(--acc);border-radius:10px;font-size:13px;color:var(--acc)}
+#batchErrors{margin:8px 0 0;padding:8px 10px;background:#1a0b10;border:1px solid var(--bad);border-radius:8px;color:#ff9db0;font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow:auto}
 .score{font-weight:800;color:var(--acc)}.cap{color:var(--mut);font-size:12px;word-break:break-word}
 button{background:var(--acc);color:#000;border:0;border-radius:8px;padding:6px 10px;font-weight:700;cursor:pointer}
 button:disabled{opacity:.5;cursor:wait}
@@ -78,7 +85,6 @@ document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>{
 
 function _clipCard(el){ return el.closest('.clip'); }
 
-/* ---------- Selection / Batch ---------- */
 function getSelectedCards(){
   return Array.from(document.querySelectorAll('.clip')).filter(c => {
     const cb = c.querySelector('.sel-clip');
@@ -172,7 +178,6 @@ async function applyTrim(btn){
   }
 }
 
-/* ---------- Publish (single & batch) ---------- */
 let _pubMode = 'single';
 let _pubCard = null;
 
@@ -262,6 +267,23 @@ async function submitPublish(){
   }
 }
 
+function _renderBatchErrors(errors){
+  const errBox = document.getElementById('batchErrors');
+  if (!errBox) return;
+  if (!errors || !errors.length) {
+    errBox.style.display = 'none';
+    errBox.textContent = '';
+    return;
+  }
+  const lines = errors.map(e => {
+    const file = e.file || 'batch';
+    const plat = e.platform ? ' [' + e.platform + ']' : '';
+    return file + plat + ': ' + (e.error || 'unknown error');
+  });
+  errBox.style.display = 'block';
+  errBox.textContent = lines.join('\\n');
+}
+
 async function pollBatchStatus(){
   try {
     const r = await fetch('/api/publish_status');
@@ -271,19 +293,27 @@ async function pollBatchStatus(){
       el.style.display = 'block';
       el.style.color = 'var(--acc)';
       el.textContent = `Publishing ${s.done}/${s.total} — ${s.current || 'working…'}`;
+      _renderBatchErrors(s.errors || []);
       setTimeout(pollBatchStatus, 2500);
     } else if (s.total > 0) {
       el.style.display = 'block';
-      el.style.color = (s.errors && s.errors.length) ? 'var(--bad)' : 'var(--acc)';
-      el.textContent = `Batch finished: ${s.done}/${s.total} published` + (s.errors && s.errors.length ? ` (${s.errors.length} errors)` : '');
-      setTimeout(() => location.reload(), 2000);
+      const hasErrors = (s.errors && s.errors.length) || (s.failed && s.failed > 0);
+      el.style.color = hasErrors ? 'var(--bad)' : 'var(--acc)';
+      const ok = s.succeeded != null ? s.succeeded : (s.total - (s.failed || 0));
+      const bad = s.failed != null ? s.failed : ((s.errors || []).length ? 1 : 0);
+      if (hasErrors) {
+        el.textContent = `Batch finished: ${ok} succeeded, ${bad} failed (${(s.errors || []).length} errors)`;
+      } else {
+        el.textContent = `Batch finished: ${ok}/${s.total} published`;
+      }
+      _renderBatchErrors(s.errors || []);
+      setTimeout(() => location.reload(), 4000);
     }
   } catch(e) {
     setTimeout(pollBatchStatus, 3000);
   }
 }
 
-/* ---------- Cleanup ---------- */
 async function cleanNow(){
   if (!confirm('Delete posted clips and clips untouched for 14+ days?')) return;
   const res = await fetch('/api/cleanup', {method: 'POST'});
@@ -305,6 +335,8 @@ _BATCH_STATE = {
     "busy": False,
     "total": 0,
     "done": 0,
+    "succeeded": 0,
+    "failed": 0,
     "current": "",
     "errors": [],
     "message": "idle",
@@ -1353,7 +1385,7 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
 <div class="stat"><b>{n_done}</b><small>videos clipped</small></div><div class="stat"><b>{n_clips}</b><small>clips ready</small></div>
 <div class="stat"><b>{n_queue}</b><small>in queue</small></div><div class="stat"><b>{n_fail}</b><small>failed</small></div></div>
 <div style="margin-top:12px;"><button class="btn-sm" onclick="cleanNow()">Clean old clips (posted + 14d stale)</button></div>
-<div id="batchStatus"></div></header>
+<div id="batchStatus"><span id="batchStatusText"></span><div id="batchErrors" style="display:none;"></div></div></header>
 <main>
 <h2>Best clips (highest virality first)</h2>
 <div class="batch-bar">
@@ -1546,6 +1578,8 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
             "busy": True,
             "total": len(clips),
             "done": 0,
+            "succeeded": 0,
+            "failed": 0,
             "current": "starting…",
             "errors": [],
             "message": "running",
@@ -1561,6 +1595,7 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
                 mp4 = out_dir / file
                 if not mp4.exists():
                     _BATCH_STATE["errors"].append({"file": file, "error": "clip file not found"})
+                    _BATCH_STATE["failed"] += 1
                     _BATCH_STATE["done"] = idx
                     continue
 
@@ -1610,13 +1645,19 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
                             description=str(description),
                             tags=list(tags) if tags else None,
                             privacy=privacy,
-                            wait_finisher=True,  # wait for draft_finisher before next clip
+                            wait_finisher=True,
                         )
                         posted_platforms.append(plat)
                     except Exception as e:
                         err_msg = str(e)
+                        print(f"[batch] {file} [{plat}] error: {err_msg}", file=sys.stderr, flush=True)
                         errors.append({"file": file, "platform": plat, "error": err_msg})
                         _BATCH_STATE["errors"].append({"file": file, "platform": plat, "error": err_msg})
+
+                if posted_platforms and not errors:
+                    _BATCH_STATE["succeeded"] += 1
+                else:
+                    _BATCH_STATE["failed"] += 1
 
                 if posted_platforms:
                     try:
@@ -1631,11 +1672,15 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
                         pass
 
                 _BATCH_STATE["done"] = idx
+                # Small cooldown between clips so Chrome/Playwright fully release the profile
+                if idx < len(clips):
+                    time.sleep(3.0)
 
             _BATCH_STATE["message"] = "done"
             _BATCH_STATE["finished_at"] = time.time()
         except Exception as e:
             _BATCH_STATE["errors"].append({"file": "batch", "error": str(e)})
+            _BATCH_STATE["failed"] += 1
             _BATCH_STATE["message"] = f"error: {e}"
         finally:
             _BATCH_STATE["busy"] = False
