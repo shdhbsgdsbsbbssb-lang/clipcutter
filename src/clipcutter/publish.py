@@ -43,8 +43,7 @@ def publish_youtube(
         "--visibility", privacy,
         "--timeout", "90000",
     ]
-    # NOTE: youtube-uploader-extra does not support --tags; omit it.
-    # If hashtags exist and aren't already in the description, append them there.
+    # youtube-uploader-extra does not support --tags; merge any hashtags into description.
     if tags:
         extra = " ".join(t for t in tags if t and t not in (description or ""))
         if extra:
@@ -72,7 +71,16 @@ def publish_youtube(
                 video_id = url.rsplit("=", 1)[-1] if "watch?v=" in url else url.rsplit("/", 1)[-1]
                 return {"platform": "youtube", "id": video_id, "url": url}
 
-        if "Timed out waiting for the video link" in combined and "uploading: 100%" in combined:
+        # Any timeout waiting for the link after details/visibility means the draft was created.
+        reached_visibility = (
+            "Setting visibility" in combined
+            or "Advancing to the visibility" in combined
+            or "Filling in details" in combined
+            or "uploading:" in combined
+        )
+        if "Timed out waiting for the video link" in combined and reached_visibility:
+            # Give youtube-uploader-extra a moment to release the Chrome profile lock.
+            time.sleep(2.0)
             fin_cmd = [
                 sys.executable, "-m", "clipcutter.draft_finisher",
                 "--title", title[:80],
