@@ -1,9 +1,8 @@
 """A local HTML dashboard: creators, their videos, and every clip ready to post.
 
 Includes manual trim (+/- buttons), subtitle language selection, YouTube .json3
-caption recovery, publishing (YouTube + optional creator-publish platforms),
-and automatic cleanup (posted clips + 14-day stale clips). No API keys required
-for trimming; YouTube publishing uses your local OAuth client file.
+caption recovery, single + batch publishing (YouTube + optional creator-publish),
+and automatic cleanup (posted clips + 14-day stale clips).
 """
 from __future__ import annotations
 
@@ -49,7 +48,13 @@ table{width:100%;border-collapse:collapse;background:var(--card);border-radius:1
 th{color:var(--mut);font-weight:500;font-size:12px}td a{color:var(--txt)}
 .clips{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:16px}
 .clip{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;display:flex;flex-direction:column}
+.clip.selected{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
 .clip video{width:100%;aspect-ratio:9/16;background:#000;display:block}.clip .b{padding:10px 12px;display:flex;flex-direction:column;gap:6px}
+.clip-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.sel-clip{width:16px;height:16px;accent-color:var(--acc);cursor:pointer;flex:0 0 auto}
+.batch-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0 4px;padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.batch-bar .info{font-size:13px;color:var(--mut)}
+#batchStatus{display:none;margin-top:10px;padding:10px 14px;background:var(--card);border:1px solid var(--acc);border-radius:10px;font-size:13px;color:var(--acc)}
 .score{font-weight:800;color:var(--acc)}.cap{color:var(--mut);font-size:12px;word-break:break-word}
 button{background:var(--acc);color:#000;border:0;border-radius:8px;padding:6px 10px;font-weight:700;cursor:pointer}
 button:disabled{opacity:.5;cursor:wait}
@@ -72,6 +77,35 @@ document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>{
 });
 
 function _clipCard(el){ return el.closest('.clip'); }
+
+/* ---------- Selection / Batch ---------- */
+function getSelectedCards(){
+  return Array.from(document.querySelectorAll('.clip')).filter(c => {
+    const cb = c.querySelector('.sel-clip');
+    return cb && cb.checked;
+  });
+}
+
+function updateSelCount(){
+  const cards = Array.from(document.querySelectorAll('.clip'));
+  let n = 0;
+  cards.forEach(c => {
+    const cb = c.querySelector('.sel-clip');
+    if (cb && cb.checked) { n++; c.classList.add('selected'); }
+    else { c.classList.remove('selected'); }
+  });
+  const countEl = document.getElementById('selCount');
+  if (countEl) countEl.textContent = n + ' selected';
+  const btn = document.getElementById('btnPublishSel');
+  if (btn) btn.disabled = (n === 0);
+  const allCb = document.getElementById('selAll');
+  if (allCb) allCb.checked = (cards.length > 0 && n === cards.length);
+}
+
+function toggleSelectAll(cb){
+  document.querySelectorAll('.sel-clip').forEach(x => { x.checked = cb.checked; });
+  updateSelCount();
+}
 
 function adjustTrim(btn, delta, which){
   const card = _clipCard(btn);
@@ -138,16 +172,35 @@ async function applyTrim(btn){
   }
 }
 
-/* ---------- Publish ---------- */
+/* ---------- Publish (single & batch) ---------- */
+let _pubMode = 'single';
 let _pubCard = null;
 
 function openPublish(btn){
+  _pubMode = 'single';
   _pubCard = _clipCard(btn);
   const hookEl = _pubCard.querySelector('b');
   const capEl = _pubCard.querySelector('.cap');
   document.getElementById('pubTitle').value = (hookEl ? hookEl.textContent : 'Clip').slice(0, 100);
   document.getElementById('pubDesc').value = capEl ? capEl.textContent : '';
+  document.getElementById('pubPerClipWrap').style.display = 'none';
+  document.getElementById('pubTitleWrap').style.display = 'block';
+  document.getElementById('pubDescWrap').style.display = 'block';
   document.getElementById('pubStatus').textContent = '';
+  document.getElementById('pubGo').disabled = false;
+  document.getElementById('pubModal').style.display = 'flex';
+}
+
+function openBatchPublish(){
+  const cards = getSelectedCards();
+  if (!cards.length) return;
+  _pubMode = 'batch';
+  _pubCard = null;
+  document.getElementById('pubPerClipWrap').style.display = 'block';
+  document.getElementById('pubPerClip').checked = true;
+  document.getElementById('pubTitle').value = '';
+  document.getElementById('pubDesc').value = '';
+  document.getElementById('pubStatus').textContent = 'Will publish ' + cards.length + ' clips sequentially.';
   document.getElementById('pubGo').disabled = false;
   document.getElementById('pubModal').style.display = 'flex';
 }
@@ -160,29 +213,73 @@ async function submitPublish(){
   const status = document.getElementById('pubStatus');
   const platforms = Array.from(document.querySelectorAll('#pubModal input[name=platform]:checked')).map(cb => cb.value);
   if (!platforms.length) { status.textContent = 'Pick at least one platform'; return; }
-  status.textContent = 'Publishing…';
+  status.textContent = _pubMode === 'batch' ? 'Queueing batch…' : 'Publishing…';
   document.getElementById('pubGo').disabled = true;
+
   try {
-    const res = await fetch('/api/publish', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        out_dir: _pubCard.dataset.outDir,
-        file: _pubCard.dataset.file,
-        platforms: platforms,
-        title: document.getElementById('pubTitle').value,
-        description: document.getElementById('pubDesc').value,
-        privacy: document.getElementById('pubPrivacy').value,
-        delete_after: document.getElementById('pubDelete').checked
-      })
-    });
-    const data = await res.json();
-    if (!data.ok) throw new Error(JSON.stringify(data.errors || data.error || 'publish failed'));
-    status.textContent = 'Published ✓' + (data.deleted ? ' (local file deleted)' : '');
-    setTimeout(() => { closePublish(); location.reload(); }, 1200);
+    if (_pubMode === 'batch') {
+      const cards = getSelectedCards();
+      const items = cards.map(c => ({out_dir: c.dataset.outDir, file: c.dataset.file}));
+      const res = await fetch('/api/publish_batch', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          clips: items,
+          platforms: platforms,
+          privacy: document.getElementById('pubPrivacy').value,
+          delete_after: document.getElementById('pubDelete').checked,
+          use_per_clip: document.getElementById('pubPerClip').checked,
+          title: document.getElementById('pubTitle').value,
+          description: document.getElementById('pubDesc').value
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'batch start failed');
+      closePublish();
+      pollBatchStatus();
+    } else {
+      const res = await fetch('/api/publish', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          out_dir: _pubCard.dataset.outDir,
+          file: _pubCard.dataset.file,
+          platforms: platforms,
+          title: document.getElementById('pubTitle').value,
+          description: document.getElementById('pubDesc').value,
+          privacy: document.getElementById('pubPrivacy').value,
+          delete_after: document.getElementById('pubDelete').checked
+        })
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(JSON.stringify(data.errors || data.error || 'publish failed'));
+      status.textContent = 'Published ✓' + (data.deleted ? ' (local file deleted)' : '');
+      setTimeout(() => { closePublish(); location.reload(); }, 1200);
+    }
   } catch (e) {
     status.textContent = 'Error: ' + e.message;
     document.getElementById('pubGo').disabled = false;
+  }
+}
+
+async function pollBatchStatus(){
+  try {
+    const r = await fetch('/api/publish_status');
+    const s = await r.json();
+    const el = document.getElementById('batchStatus');
+    if (s.busy) {
+      el.style.display = 'block';
+      el.style.color = 'var(--acc)';
+      el.textContent = `Publishing ${s.done}/${s.total} — ${s.current || 'working…'}`;
+      setTimeout(pollBatchStatus, 2500);
+    } else if (s.total > 0) {
+      el.style.display = 'block';
+      el.style.color = (s.errors && s.errors.length) ? 'var(--bad)' : 'var(--acc)';
+      el.textContent = `Batch finished: ${s.done}/${s.total} published` + (s.errors && s.errors.length ? ` (${s.errors.length} errors)` : '');
+      setTimeout(() => location.reload(), 2000);
+    }
+  } catch(e) {
+    setTimeout(pollBatchStatus, 3000);
   }
 }
 
@@ -194,9 +291,25 @@ async function cleanNow(){
   alert('Deleted ' + (data.deleted_files || 0) + ' files, freed ' + Math.round((data.freed_bytes || 0) / 1e6) + ' MB');
   location.reload();
 }
+
+document.addEventListener('DOMContentLoaded', () => {
+  updateSelCount();
+  pollBatchStatus();
+});
 """
 
 _TRIM_LOCK = threading.Lock()
+
+_BATCH_LOCK = threading.Lock()
+_BATCH_STATE = {
+    "busy": False,
+    "total": 0,
+    "done": 0,
+    "current": "",
+    "errors": [],
+    "message": "idle",
+    "finished_at": 0,
+}
 
 LANG_OPTIONS = [
     ("en", "English (en)"),
@@ -300,7 +413,6 @@ def _split_text_into_words(text: str, start: float, end: float) -> list[dict]:
 
 
 def _parse_json3(path: Path, win_start: float, win_end: float) -> list[dict]:
-    """Parse a YouTube .json3 caption file into word-level dicts."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
@@ -377,7 +489,6 @@ def _find_downloads_dir(cfg: dict, out_dir: Path) -> Path | None:
 
 def _load_json3_words(cfg: dict, out_dir: Path, start: float, end: float,
                       prefer_lang: str | None = None) -> list[dict]:
-    """Search .work/downloads for matching YouTube .json3 captions."""
     dl = _find_downloads_dir(cfg, out_dir)
     if not dl:
         return []
@@ -463,12 +574,10 @@ def _load_full_words(cfg: dict, out_dir: Path, clip: dict, prefer_lang: str | No
     start = _safe_float(clip.get("start"), 0.0)
     end = _safe_float(clip.get("end"), 0.0)
 
-    # 1) YouTube .json3 captions (best recovery for trimmed/expanded windows)
     j3 = _load_json3_words(cfg, out_dir, start, end, prefer_lang=prefer_lang)
     if j3:
         return j3
 
-    # 2) clip_XX.json
     f = clip.get("file")
     if f:
         detail = _load_clip_detail(out_dir, f)
@@ -476,7 +585,6 @@ def _load_full_words(cfg: dict, out_dir: Path, clip: dict, prefer_lang: str | No
         if words and not (start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words)):
             return words
 
-    # 3) transcript.json / words.json / meta.json
     for name in ("transcript.json", "words.json", "asr.json", "meta.json", "info.json"):
         p = out_dir / name
         if not p.exists():
@@ -489,7 +597,6 @@ def _load_full_words(cfg: dict, out_dir: Path, clip: dict, prefer_lang: str | No
         if words and not (start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words)):
             return words
 
-    # 4) clip words
     words = _words_from_obj(clip.get("words") or [])
     if words and start > 10 and all(w["e"] < start - 5 or w["s"] > end + 5 for w in words):
         return []
@@ -585,7 +692,6 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
         if "clip_" not in p.name.lower() and p.name.lower() not in ("source.mp4", "video.mp4"):
             candidates.append(p.resolve())
 
-    # Prefer the candidate with an audio stream (merged mp4) over video-only `.video.mp4`
     for c in candidates:
         if _has_audio_stream(c):
             return c
@@ -811,12 +917,10 @@ _FR_WORDS = {"les", "des", "une", "pour", "avec", "dans", "pas", "sur", "mais", 
 
 
 def _detect_words_language(words: list[dict]) -> str:
-    """Return 'en', 'de', 'es', 'fr', 'other', or 'unknown'."""
     if not words:
         return "unknown"
     text = " ".join(str(w.get("w", "")) for w in words[:80])
 
-    # Non-Latin scripts
     if re.search(r"[\u0900-\u097F]", text):
         return "hi"
     if re.search(r"[\u3040-\u30ff]", text):
@@ -884,28 +988,23 @@ def _prepare_words_for_language(
         return [{**w, "w": translit.hinglish(w["w"])} for w in tr], "hinglish"
 
     if lang == "en":
-        # 1) If existing words are already English, keep them verbatim (no Google Translate!)
         if base and detected == "en":
             return base, "en"
 
-        # 2) If existing words are foreign (e.g. German), translate them to English
         if base and detected not in ("en", "unknown"):
             translated = _translate_words(base, "en", source_lang=detected if detected != "other" else "auto")
             if translated:
                 return translated, "en"
             return base, "en"
 
-        # 3) Try Whisper on audio only if we have real audio and no good existing words
         tr = _transcribe_segment(cfg, source_video, new_start, new_end, "en")
         if tr:
             return tr, "en"
 
-        # 4) Fallback to whatever we have rather than mangling it
         if base:
             return base, "en"
         return [], "en"
 
-    # Other target languages (de, es, fr, etc.)
     if base and detected == lang:
         return base, lang
 
@@ -1215,8 +1314,14 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
         clip_html.append(
             f'<div class="clip" data-out-dir="{_e(out_dir)}" data-file="{_e(file)}">'
             f'<video src="{_e(c["_path"])}" controls preload="metadata" playsinline></video>'
-            f'<div class="b"><div><span class="score">{c.get("virality", "–")}</span> '
+            f'<div class="b">'
+            f'<div class="clip-head">'
+            f'<label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--mut);">'
+            f'<input type="checkbox" class="sel-clip" onchange="updateSelCount()"> Select'
+            f'</label>'
+            f'<div><span class="score">{c.get("virality", "–")}</span> '
             f'<span class="sub">virality · {_e(c["_creator"])}</span></div>'
+            f'</div>'
             f'<b>{_e(c.get("hook", ""))}</b><div class="cap">{_e(cap)}</div>'
             f'<div><button data-copy="{_e(cap)}">copy caption</button> '
             f'<button class="btn-sm" onclick="openPublish(this)">Publish</button> '
@@ -1247,27 +1352,44 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
 <div class="stats"><div class="stat"><b>{len(creators)}</b><small>creators</small></div>
 <div class="stat"><b>{n_done}</b><small>videos clipped</small></div><div class="stat"><b>{n_clips}</b><small>clips ready</small></div>
 <div class="stat"><b>{n_queue}</b><small>in queue</small></div><div class="stat"><b>{n_fail}</b><small>failed</small></div></div>
-<div style="margin-top:12px;"><button class="btn-sm" onclick="cleanNow()">Clean old clips (posted + 14d stale)</button></div></header>
+<div style="margin-top:12px;"><button class="btn-sm" onclick="cleanNow()">Clean old clips (posted + 14d stale)</button></div>
+<div id="batchStatus"></div></header>
 <main>
 <h2>Best clips (highest virality first)</h2>
+<div class="batch-bar">
+  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+    <input id="selAll" type="checkbox" onchange="toggleSelectAll(this)"> Select all
+  </label>
+  <span id="selCount" class="info">0 selected</span>
+  <button id="btnPublishSel" onclick="openBatchPublish()" disabled>Publish selected</button>
+</div>
 {'<div class="clips">' + ''.join(clip_html) + '</div>' if clip_html else '<div class="empty">no clips yet: run <code>clipcutter track</code></div>'}
 <h2>Creators</h2><div class="creators">{''.join(cr_html) or '<div class="empty">add one: clipcutter add &lt;channel url&gt;</div>'}</div>
 <h2>Videos</h2><table><tr><th>status</th><th>creator</th><th>video</th><th>length</th><th>clips</th><th>updated</th></tr>{''.join(rows)}</table>
 </main>
 
 <div id="pubModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:999;align-items:center;justify-content:center;">
-  <div style="background:#15151d;border:1px solid #262633;border-radius:14px;padding:18px;width:420px;max-width:92vw;">
-    <h3 style="margin:0 0 10px;">Publish clip</h3>
+  <div style="background:#15151d;border:1px solid #262633;border-radius:14px;padding:18px;width:440px;max-width:92vw;">
+    <h3 style="margin:0 0 10px;">Publish clip(s)</h3>
     <label style="display:block;font-size:12px;color:#8b8b9a;margin:8px 0 2px;">Platforms</label>
     <div style="display:flex;gap:12px;flex-wrap:wrap;">
       <label><input type="checkbox" name="platform" value="youtube" checked> YouTube</label>
       <label><input type="checkbox" name="platform" value="tiktok"> TikTok</label>
       <label><input type="checkbox" name="platform" value="instagram"> Instagram</label>
     </div>
-    <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Title</label>
-    <input id="pubTitle" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;">
-    <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Description</label>
-    <textarea id="pubDesc" rows="3" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;"></textarea>
+    <div id="pubPerClipWrap" style="display:none;margin-top:10px;">
+      <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+        <input id="pubPerClip" type="checkbox" checked> Use each clip's own hook &amp; post caption
+      </label>
+    </div>
+    <div id="pubTitleWrap">
+      <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Title</label>
+      <input id="pubTitle" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;">
+    </div>
+    <div id="pubDescWrap">
+      <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Description</label>
+      <textarea id="pubDesc" rows="3" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;"></textarea>
+    </div>
     <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Privacy</label>
     <select id="pubPrivacy" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;">
       <option value="unlisted">Unlisted</option>
@@ -1409,6 +1531,121 @@ def _load_cfg_and_con():
     return cfg, con
 
 
+def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> None:
+    """Sequential batch publisher: upload -> finish draft -> delete -> next clip."""
+    clips = payload.get("clips") or []
+    platforms = payload.get("platforms") or ["youtube"]
+    privacy = payload.get("privacy") or "unlisted"
+    delete_after = bool(payload.get("delete_after", True))
+    use_per_clip = bool(payload.get("use_per_clip", True))
+    global_title = payload.get("title") or ""
+    global_desc = payload.get("description") or ""
+
+    with _BATCH_LOCK:
+        _BATCH_STATE.update({
+            "busy": True,
+            "total": len(clips),
+            "done": 0,
+            "current": "starting…",
+            "errors": [],
+            "message": "running",
+            "finished_at": 0,
+        })
+
+        try:
+            for idx, item in enumerate(clips, start=1):
+                out_dir = Path(item.get("out_dir", "")).resolve()
+                file = item.get("file", "")
+                _BATCH_STATE["current"] = f"{file} ({idx}/{len(clips)})"
+
+                mp4 = out_dir / file
+                if not mp4.exists():
+                    _BATCH_STATE["errors"].append({"file": file, "error": "clip file not found"})
+                    _BATCH_STATE["done"] = idx
+                    continue
+
+                detail = _load_clip_detail(out_dir, file)
+                idx_entry = {}
+                idx_path = out_dir / "index.json"
+                if idx_path.exists():
+                    try:
+                        for c in json.loads(idx_path.read_text(encoding="utf-8")):
+                            if c.get("file") == file:
+                                idx_entry = c
+                                break
+                    except Exception:
+                        pass
+
+                if use_per_clip:
+                    title = (
+                        detail.get("title")
+                        or detail.get("hook")
+                        or idx_entry.get("title")
+                        or idx_entry.get("hook")
+                        or Path(file).stem
+                    )
+                    description = (
+                        detail.get("post_caption")
+                        or detail.get("description")
+                        or idx_entry.get("post_caption")
+                        or idx_entry.get("description")
+                        or ""
+                    )
+                    tags = detail.get("hashtags") or idx_entry.get("hashtags") or []
+                else:
+                    title = global_title or Path(file).stem
+                    description = global_desc
+                    tags = []
+
+                posted_platforms = []
+                errors = []
+                _BATCH_STATE["current"] = f"{file} — uploading…"
+
+                for plat in platforms:
+                    try:
+                        publish_mod.publish_clip(
+                            plat,
+                            mp4,
+                            title=str(title)[:100],
+                            description=str(description),
+                            tags=list(tags) if tags else None,
+                            privacy=privacy,
+                            wait_finisher=True,  # wait for draft_finisher before next clip
+                        )
+                        posted_platforms.append(plat)
+                    except Exception as e:
+                        err_msg = str(e)
+                        errors.append({"file": file, "platform": plat, "error": err_msg})
+                        _BATCH_STATE["errors"].append({"file": file, "platform": plat, "error": err_msg})
+
+                if posted_platforms:
+                    try:
+                        cleanup_mod.mark_posted(out_dir, file, posted_platforms)
+                    except Exception:
+                        pass
+
+                if delete_after and not errors and posted_platforms:
+                    try:
+                        cleanup_mod.delete_clip_files(out_dir, file)
+                    except Exception:
+                        pass
+
+                _BATCH_STATE["done"] = idx
+
+            _BATCH_STATE["message"] = "done"
+            _BATCH_STATE["finished_at"] = time.time()
+        except Exception as e:
+            _BATCH_STATE["errors"].append({"file": "batch", "error": str(e)})
+            _BATCH_STATE["message"] = f"error: {e}"
+        finally:
+            _BATCH_STATE["busy"] = False
+            _BATCH_STATE["current"] = ""
+            try:
+                build(cfg, con, creators)
+            except Exception:
+                pass
+
+
 def serve_dashboard(
     cfg: dict,
     con: sqlite3.Connection,
@@ -1422,7 +1659,6 @@ def serve_dashboard(
     out_root = Path(cfg["output_dir"]).resolve()
     build(cfg, con, creators)
 
-    # --- automatic cleanup: posted clips + 14-day stale clips ---
     try:
         _stats = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=14)
         if _stats.get("deleted_files"):
@@ -1434,6 +1670,8 @@ def serve_dashboard(
     def _cleanup_loop():
         while True:
             time.sleep(6 * 3600)
+            if _BATCH_STATE.get("busy"):
+                continue
             try:
                 _s = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=14)
                 if _s.get("deleted_files"):
@@ -1461,6 +1699,12 @@ def serve_dashboard(
 
         def do_GET(self):
             parsed = urlparse(self.path)
+
+            if parsed.path == "/api/publish_status":
+                with _BATCH_LOCK:
+                    state = dict(_BATCH_STATE)
+                self._send_json(200, state)
+                return
 
             if parsed.path == "/api/download":
                 qs = urllib.parse.parse_qs(parsed.query)
@@ -1522,6 +1766,9 @@ def serve_dashboard(
             raw = self.rfile.read(length) if length else b""
 
             if parsed.path == "/api/cleanup":
+                if _BATCH_STATE.get("busy"):
+                    self._send_json(409, {"ok": False, "error": "batch publish in progress"})
+                    return
                 try:
                     stats = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=14)
                     try:
@@ -1531,6 +1778,27 @@ def serve_dashboard(
                     self._send_json(200, {"ok": True, **stats})
                 except Exception as e:
                     self._send_json(500, {"ok": False, "error": str(e)})
+                return
+
+            if parsed.path == "/api/publish_batch":
+                if _BATCH_STATE.get("busy"):
+                    self._send_json(409, {"ok": False, "error": "batch publish already running"})
+                    return
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": f"bad request: {e}"})
+                    return
+                clips = payload.get("clips") or []
+                if not clips:
+                    self._send_json(400, {"ok": False, "error": "no clips selected"})
+                    return
+                threading.Thread(
+                    target=_batch_worker,
+                    args=(payload, cfg, con, creators),
+                    daemon=True,
+                ).start()
+                self._send_json(200, {"ok": True, "queued": len(clips)})
                 return
 
             if parsed.path == "/api/publish":
@@ -1561,6 +1829,7 @@ def serve_dashboard(
                             res = publish_mod.publish_clip(
                                 plat, mp4, title=title, description=description,
                                 tags=tags, privacy=privacy,
+                                wait_finisher=False,
                             )
                             results.append(res)
                             posted_platforms.append(plat)
