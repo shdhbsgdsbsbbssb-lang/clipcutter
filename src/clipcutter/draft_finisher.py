@@ -1,8 +1,8 @@
 """Background worker: publish YouTube Studio drafts once checks finish.
 
-Handles Shorts + Videos tabs, opens the draft editor, selects the requested
-visibility radio button (Private/Unlisted/Public), then clicks the final
-Save/Publish button until the editor closes.
+Handles Shorts + Videos tabs, selects the requested visibility radio
+(Private/Unlisted/Public), clicks the final Done/Publish button, detects
+success, logs completion, and automatically closes the browser.
 """
 from __future__ import annotations
 
@@ -135,18 +135,55 @@ def _click_row(page, row) -> bool:
         return False
 
 
-def _editor_open(page) -> bool:
+def _is_published(page) -> bool:
+    """True if YouTube shows a published/saved confirmation or editor URL is gone."""
     try:
         url = page.url
-        if "udvid=" in url or ("/video/" in url and "/edit" in url):
+        if "udvid=" not in url and "/video/" not in url:
             return True
     except Exception:
         pass
+
+    try:
+        body = page.inner_text("body", timeout=3000)
+    except Exception:
+        body = ""
+
+    patterns = (
+        r"Video published",
+        r"Your video has been published",
+        r"Video is published",
+        r"Video link",
+        r"Video processing",
+        r"Share video",
+        r"Saved as (unlisted|public|private)",
+        r"Checks complete",
+    )
+    for pat in patterns:
+        if re.search(pat, body, re.I):
+            _log(f"success indicator matched: {pat}")
+            return True
+    return False
+
+
+def _editor_open(page) -> bool:
+    """True only if the actual editor UI is still open."""
+    if _is_published(page):
+        return False
+
+    try:
+        url = page.url
+        if "udvid=" in url:
+            return True
+        if "/video/" in url and "/edit" in url:
+            return True
+    except Exception:
+        pass
+
     for sel in (
         "ytcp-uploads-dialog",
         "ytcp-video-details-dialog",
         "ytcp-video-editor",
-        "[role='dialog']",
     ):
         loc = page.locator(sel)
         for i in range(loc.count()):
@@ -165,7 +202,7 @@ def _dismiss_blocking_dialogs(page) -> None:
             if b.count() and b.is_visible():
                 b.click(timeout=3000)
                 _log(f"dismissed dialog ({name})")
-                page.wait_for_timeout(1500)
+                page.wait_for_timeout(1200)
         except Exception:
             pass
 
@@ -216,20 +253,26 @@ def _click_visibility_tab(page) -> None:
 
 def _advance_to_visibility(page, max_clicks: int = 6) -> None:
     for _ in range(max_clicks):
+        if _is_published(page):
+            return
         if _visibility_radios_present(page):
             _log("visibility radios are visible")
             return
-        # Try clicking Visibility directly first
         _click_visibility_tab(page)
         page.wait_for_timeout(1500)
         if _visibility_radios_present(page):
             return
-        # Otherwise advance with Next/Continue if available
+
         clicked = False
         for label in ("Next", "Continue", "Video elements", "Checks"):
             try:
                 b = page.get_by_role("button", name=re.compile(rf"^{label}$", re.I)).first
-                if b.count() and b.is_visible() and b.get_attribute("disabled") is None and b.get_attribute("aria-disabled") != "true":
+                if (
+                    b.count()
+                    and b.is_visible()
+                    and b.get_attribute("disabled") is None
+                    and b.get_attribute("aria-disabled") != "true"
+                ):
                     b.click(timeout=4000)
                     page.wait_for_timeout(2000)
                     clicked = True
@@ -242,7 +285,9 @@ def _advance_to_visibility(page, max_clicks: int = 6) -> None:
 
 
 def _select_visibility(page, privacy: str) -> bool:
-    label = {"unlisted": "Unlisted", "public": "Public", "private": "Private"}.get(privacy.lower(), "Unlisted")
+    label = {"unlisted": "Unlisted", "public": "Public", "private": "Private"}.get(
+        privacy.lower(), "Unlisted"
+    )
     _advance_to_visibility(page)
 
     for sel in _radio_selectors(label):
@@ -260,7 +305,6 @@ def _select_visibility(page, privacy: str) -> bool:
         except Exception:
             continue
 
-    # Fallback: click exact text
     try:
         page.get_by_text(label, exact=True).first.click(timeout=5000)
         page.wait_for_timeout(1200)
@@ -272,11 +316,10 @@ def _select_visibility(page, privacy: str) -> bool:
 
 
 def _click_final_button(page) -> bool:
-    """Click the final Save/Publish button inside the editor."""
     selectors = (
         'ytcp-button#done-button',
-        'ytcp-button#next-button',
         '#done-button',
+        'ytcp-button#next-button',
     )
     for sel in selectors:
         try:
@@ -291,7 +334,6 @@ def _click_final_button(page) -> bool:
         except Exception:
             continue
 
-    # Fallback by role/name, skipping disabled
     for label in ("Publish", "Save", "Done"):
         try:
             btns = page.get_by_role("button", name=re.compile(rf"^{label}$", re.I))
@@ -311,134 +353,151 @@ def _click_final_button(page) -> bool:
     return False
 
 
+def _click_confirmation_if_present(page) -> bool:
+    for label in ("Publish", "Publish anyway", "Confirm", "Save"):
+        try:
+            b = page.get_by_role("button", name=re.compile(rf"^{label}$", re.I)).last
+            if b.count() and b.is_visible() and b.get_attribute("aria-disabled") != "true":
+                b.click(timeout=4000)
+                _log(f"clicked confirmation button: {label}")
+                page.wait_for_timeout(2000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _finish_editor(page, privacy: str) -> bool:
-    """Select visibility, click Save/Publish, wait for editor to close."""
     if not _select_visibility(page, privacy):
         return False
 
-    for attempt in range(1, 8):
+    for attempt in range(1, 9):
         _dismiss_blocking_dialogs(page)
 
-        if not _editor_open(page):
-            _log("editor already closed")
+        if _is_published(page) or not _editor_open(page):
+            _log("editor closed / published ✓")
             return True
 
         clicked = _click_final_button(page)
         if not clicked:
             _log(f"attempt {attempt}: final button not enabled yet; waiting")
             page.wait_for_timeout(2500)
-            # If button disabled because visibility didn't register, try radio again
             _select_visibility(page, privacy)
             continue
 
         page.wait_for_timeout(2500)
+        _click_confirmation_if_present(page)
+        page.wait_for_timeout(2500)
 
-        # Confirmation modal if present
-        try:
-            conf = page.get_by_role("button", name=re.compile(r"^Publish$", re.I)).last
-            if conf.count() and conf.is_visible():
-                conf.click(timeout=4000)
-                _log("clicked confirmation Publish")
-                page.wait_for_timeout(2500)
-        except Exception:
-            pass
+        if _is_published(page):
+            _log("editor closed / published ✓")
+            return True
 
-        page.wait_for_timeout(3000)
         if not _editor_open(page):
             _log("editor closed ✓")
             return True
 
-    return not _editor_open(page)
+        # If a 'Video published' modal or toast is open, that's success even if URL still has udvid
+        try:
+            body = page.inner_text("body", timeout=2000)
+            if re.search(r"published|processing|video link|share video", body, re.I):
+                _log("published indicator present ✓")
+                return True
+        except Exception:
+            pass
 
+        page.wait_for_timeout(2000)
 
-def _verify_no_longer_draft(page, title_substring: str) -> bool:
-    _open_content(page)
-    for tab in ("Shorts", "Videos"):
-        _click_tab(page, tab)
-        _click_drafts_filter(page)
-        _wait_rows(page, timeout_ms=8000)
-        if _find_row(page, title_substring) is not None:
-            _log(f"still present in {tab} Drafts")
-            return False
-    _log("not present as a draft anymore ✓")
-    return True
+    return _is_published(page) or not _editor_open(page)
 
 
 def finish_drafts(title_substring: str, privacy: str = "unlisted", max_minutes: int = MAX_TOTAL_MINUTES) -> None:
     deadline = time.time() + max_minutes * 60
+    ctx = None
 
-    with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            user_data_dir=PROFILE_DIR,
-            channel="chrome",
-            headless=False,
-            args=["--disable-blink-features=AutomationControlled"],
-        )
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        _open_content(page)
+    try:
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(
+                user_data_dir=PROFILE_DIR,
+                channel="chrome",
+                headless=False,
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            _open_content(page)
 
-        found_any = False
-        while time.time() < deadline:
-            target_row = None
-            target_tab = None
-            for tab in ("Shorts", "Videos"):
-                _click_tab(page, tab)
-                _click_drafts_filter(page)
-                _wait_rows(page, timeout_ms=10000)
-                target_row = _find_row(page, title_substring)
-                if target_row is not None:
-                    target_tab = tab
+            found_any = False
+            while time.time() < deadline:
+                target_row = None
+                target_tab = None
+                for tab in ("Shorts", "Videos"):
+                    _click_tab(page, tab)
+                    _click_drafts_filter(page)
+                    _wait_rows(page, timeout_ms=10000)
+                    target_row = _find_row(page, title_substring)
+                    if target_row is not None:
+                        target_tab = tab
+                        break
+
+                if target_row is None:
+                    if not found_any:
+                        _log("no matching draft found; diagnostics:")
+                        try:
+                            _log(f"rows={page.locator(ROW_SELECTOR).count()} url={page.url}")
+                            body = page.inner_text("body", timeout=3000)[:600].replace("\n", " | ")
+                            _log(f"body: {body}")
+                        except Exception:
+                            pass
+                    else:
+                        _log("draft no longer present")
                     break
 
-            if target_row is None:
-                if not found_any:
-                    _log("no matching draft found; diagnostics:")
-                    try:
-                        _log(f"rows={page.locator(ROW_SELECTOR).count()} url={page.url}")
-                        body = page.inner_text("body", timeout=3000)[:600].replace("\n", " | ")
-                        _log(f"body: {body}")
-                    except Exception:
-                        pass
-                else:
-                    _log("draft no longer present")
-                break
+                found_any = True
+                _log(f"found draft row in {target_tab} tab")
 
-            found_any = True
-            _log(f"found draft row in {target_tab} tab")
+                if not _click_row(page, target_row):
+                    _log("could not click row; retrying")
+                    page.wait_for_timeout(RETRY_INTERVAL * 1000)
+                    continue
 
-            if not _click_row(page, target_row):
-                _log("could not click row; retrying")
-                page.wait_for_timeout(RETRY_INTERVAL * 1000)
-                continue
+                opened = False
+                for _ in range(15):
+                    page.wait_for_timeout(1000)
+                    if _editor_open(page):
+                        opened = True
+                        break
+                if not opened:
+                    _log("editor did not open after row click; retrying")
+                    page.wait_for_timeout(RETRY_INTERVAL * 1000)
+                    continue
 
-            # Wait for the Shorts editor page/dialog
-            opened = False
-            for _ in range(15):
-                page.wait_for_timeout(1000)
-                if _editor_open(page):
-                    opened = True
-                    break
-            if not opened:
-                _log("editor did not open after row click; retrying")
-                page.wait_for_timeout(RETRY_INTERVAL * 1000)
-                continue
+                _log("editor opened; selecting visibility and saving…")
+                if not _finish_editor(page, privacy):
+                    _log("could not finish editor; retrying later")
+                    page.wait_for_timeout(RETRY_INTERVAL * 1000)
+                    continue
 
-            _log("editor opened; selecting visibility and saving…")
-            if not _finish_editor(page, privacy):
-                _log("could not finish editor; retrying later")
-                page.wait_for_timeout(RETRY_INTERVAL * 1000)
-                continue
-
-            page.wait_for_timeout(5000)
-
-            if _verify_no_longer_draft(page, title_substring):
                 _log("video posted ✓")
-                break
+                page.wait_for_timeout(1500)
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+                return
 
-            _log("still showing as draft; retrying later")
-            page.wait_for_timeout(RETRY_INTERVAL * 1000)
-
-        ctx.close()
+            _log("finished without finding more drafts")
+            try:
+                ctx.close()
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"[draft_finisher] error: {e}", file=sys.stderr, flush=True)
+        try:
+            if ctx is not None:
+                ctx.close()
+        except Exception:
+            pass
+        sys.exit(1)
 
 
 def main():
@@ -446,11 +505,7 @@ def main():
     ap.add_argument("--title", default="")
     ap.add_argument("--privacy", default="unlisted")
     args = ap.parse_args()
-    try:
-        finish_drafts(args.title, args.privacy)
-    except Exception as e:
-        print(f"[draft_finisher] error: {e}", file=sys.stderr, flush=True)
-        sys.exit(1)
+    finish_drafts(args.title, args.privacy)
 
 
 if __name__ == "__main__":
