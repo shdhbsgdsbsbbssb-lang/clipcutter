@@ -1,9 +1,8 @@
-"""Background worker: publish YouTube Studio drafts by clicking Next/Save/Publish
-until the editor closes. Works for both Shorts and Videos tabs.
+"""Background worker: publish YouTube Studio drafts once checks finish.
 
-No assumptions about which dialog element the editor uses (Shorts drafts open
-as a full-page editor, Videos drafts open in a dialog — the click-through loop
-handles both).
+Handles Shorts + Videos tabs, opens the draft editor, selects the requested
+visibility radio button (Private/Unlisted/Public), then clicks the final
+Save/Publish button until the editor closes.
 """
 from __future__ import annotations
 
@@ -136,31 +135,30 @@ def _click_row(page, row) -> bool:
         return False
 
 
-def _editor_visible(page) -> bool:
-    """True if we look like we're inside some editor (dialog or full-page /edit)."""
+def _editor_open(page) -> bool:
     try:
-        if "/video/" in page.url and "/edit" in page.url:
+        url = page.url
+        if "udvid=" in url or ("/video/" in url and "/edit" in url):
             return True
-        for sel in (
-            "ytcp-uploads-dialog",
-            "ytcp-video-details-dialog",
-            "[role='dialog']",
-            "ytcp-video-editor",
-        ):
-            loc = page.locator(sel)
-            for i in range(loc.count()):
-                try:
-                    if loc.nth(i).is_visible():
-                        return True
-                except Exception:
-                    continue
-        return False
     except Exception:
-        return False
+        pass
+    for sel in (
+        "ytcp-uploads-dialog",
+        "ytcp-video-details-dialog",
+        "ytcp-video-editor",
+        "[role='dialog']",
+    ):
+        loc = page.locator(sel)
+        for i in range(loc.count()):
+            try:
+                if loc.nth(i).is_visible():
+                    return True
+            except Exception:
+                continue
+    return False
 
 
 def _dismiss_blocking_dialogs(page) -> None:
-    """Dismiss 'still checking' / 'are you sure' modals with Got it/OK if present."""
     for name in ("^Got it$", "^OK$", "^Close$"):
         try:
             b = page.get_by_role("button", name=re.compile(name, re.I)).last
@@ -172,70 +170,194 @@ def _dismiss_blocking_dialogs(page) -> None:
             pass
 
 
-def _click_next_enabled(page) -> str | None:
-    """Find and click the next enabled action button. Returns its label or None."""
-    for label in ("Next", "Save", "Publish", "Done", "Confirm", "Continue"):
+def _radio_selectors(label: str) -> tuple[str, ...]:
+    upper = label.upper()
+    return (
+        f'tp-yt-paper-radio-button[name="{upper}"]',
+        f'ytcp-radio-button[name="{upper}"]',
+        f'#{label.lower()}-radio-button',
+        f'tp-yt-paper-radio-button:has-text("{label}")',
+        f'ytcp-radio-button:has-text("{label}")',
+        f'[role="radio"]:has-text("{label}")',
+    )
+
+
+def _visibility_radios_present(page) -> bool:
+    for label in ("Unlisted", "Public", "Private"):
+        for sel in _radio_selectors(label):
+            try:
+                if page.locator(sel).count() > 0:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _click_visibility_tab(page) -> None:
+    for sel in (
+        'ytcp-step-header:has-text("Visibility")',
+        'tp-yt-paper-tab:has-text("Visibility")',
+        '[role="tab"]:has-text("Visibility")',
+        '#visibility-tab',
+        'ytcp-uploads-dialog :text-is("Visibility")',
+        'ytcp-video-details-dialog :text-is("Visibility")',
+    ):
         try:
-            btns = page.get_by_role("button", name=re.compile(rf"^{label}$", re.I))
-            n = btns.count()
-            for i in range(n):
-                b = btns.nth(i)
-                try:
-                    if not b.is_visible():
-                        continue
-                    if b.get_attribute("disabled") is not None:
-                        continue
-                    if b.get_attribute("aria-disabled") == "true":
-                        continue
-                    b.click(timeout=4000)
-                    return label
-                except Exception:
-                    continue
+            el = page.locator(sel).first
+            if el.count() and el.is_visible():
+                el.click(timeout=5000)
+                page.wait_for_timeout(2000)
+                _log("opened Visibility step")
+                return
         except Exception:
             continue
-    return None
+    _log("could not find Visibility step tab")
 
 
-def _click_through_editor(page, max_passes: int = 15) -> bool:
-    """Click Next/Save/Publish repeatedly until the editor goes away."""
-    for pass_no in range(1, max_passes + 1):
+def _advance_to_visibility(page, max_clicks: int = 6) -> None:
+    for _ in range(max_clicks):
+        if _visibility_radios_present(page):
+            _log("visibility radios are visible")
+            return
+        # Try clicking Visibility directly first
+        _click_visibility_tab(page)
+        page.wait_for_timeout(1500)
+        if _visibility_radios_present(page):
+            return
+        # Otherwise advance with Next/Continue if available
+        clicked = False
+        for label in ("Next", "Continue", "Video elements", "Checks"):
+            try:
+                b = page.get_by_role("button", name=re.compile(rf"^{label}$", re.I)).first
+                if b.count() and b.is_visible() and b.get_attribute("disabled") is None and b.get_attribute("aria-disabled") != "true":
+                    b.click(timeout=4000)
+                    page.wait_for_timeout(2000)
+                    clicked = True
+                    _log(f"advanced via {label}")
+                    break
+            except Exception:
+                continue
+        if not clicked:
+            page.wait_for_timeout(1500)
+
+
+def _select_visibility(page, privacy: str) -> bool:
+    label = {"unlisted": "Unlisted", "public": "Public", "private": "Private"}.get(privacy.lower(), "Unlisted")
+    _advance_to_visibility(page)
+
+    for sel in _radio_selectors(label):
+        try:
+            el = page.locator(sel).first
+            if el.count():
+                try:
+                    el.scroll_into_view_if_needed(timeout=3000)
+                except Exception:
+                    pass
+                el.click(timeout=5000)
+                page.wait_for_timeout(1200)
+                _log(f"selected visibility radio: {label}")
+                return True
+        except Exception:
+            continue
+
+    # Fallback: click exact text
+    try:
+        page.get_by_text(label, exact=True).first.click(timeout=5000)
+        page.wait_for_timeout(1200)
+        _log(f"selected visibility via text: {label}")
+        return True
+    except Exception as e:
+        _log(f"failed to select visibility {label}: {e}")
+        return False
+
+
+def _click_final_button(page) -> bool:
+    """Click the final Save/Publish button inside the editor."""
+    selectors = (
+        'ytcp-button#done-button',
+        'ytcp-button#next-button',
+        '#done-button',
+    )
+    for sel in selectors:
+        try:
+            el = page.locator(sel).first
+            if el.count() and el.is_visible():
+                disabled = el.get_attribute("disabled")
+                aria = el.get_attribute("aria-disabled")
+                if disabled is None and aria != "true":
+                    el.click(timeout=5000)
+                    _log(f"clicked final button via {sel}")
+                    return True
+        except Exception:
+            continue
+
+    # Fallback by role/name, skipping disabled
+    for label in ("Publish", "Save", "Done"):
+        try:
+            btns = page.get_by_role("button", name=re.compile(rf"^{label}$", re.I))
+            for i in range(btns.count()):
+                b = btns.nth(i)
+                if not b.is_visible():
+                    continue
+                if b.get_attribute("disabled") is not None:
+                    continue
+                if b.get_attribute("aria-disabled") == "true":
+                    continue
+                b.click(timeout=5000)
+                _log(f"clicked final button: {label}")
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _finish_editor(page, privacy: str) -> bool:
+    """Select visibility, click Save/Publish, wait for editor to close."""
+    if not _select_visibility(page, privacy):
+        return False
+
+    for attempt in range(1, 8):
         _dismiss_blocking_dialogs(page)
 
-        label = _click_next_enabled(page)
-        if label:
-            _log(f"pass {pass_no}: clicked {label}")
+        if not _editor_open(page):
+            _log("editor already closed")
+            return True
+
+        clicked = _click_final_button(page)
+        if not clicked:
+            _log(f"attempt {attempt}: final button not enabled yet; waiting")
             page.wait_for_timeout(2500)
+            # If button disabled because visibility didn't register, try radio again
+            _select_visibility(page, privacy)
+            continue
 
-            # Some flows show a second confirmation modal titled Publish
-            try:
-                conf = page.get_by_role("button", name=re.compile(r"^Publish$", re.I)).last
-                if conf.count() and conf.is_visible():
-                    conf.click(timeout=4000)
-                    _log("clicked confirmation Publish")
-                    page.wait_for_timeout(2500)
-            except Exception:
-                pass
-        else:
-            _log(f"pass {pass_no}: no enabled action button found")
-            page.wait_for_timeout(2000)
+        page.wait_for_timeout(2500)
 
-        if not _editor_visible(page):
+        # Confirmation modal if present
+        try:
+            conf = page.get_by_role("button", name=re.compile(r"^Publish$", re.I)).last
+            if conf.count() and conf.is_visible():
+                conf.click(timeout=4000)
+                _log("clicked confirmation Publish")
+                page.wait_for_timeout(2500)
+        except Exception:
+            pass
+
+        page.wait_for_timeout(3000)
+        if not _editor_open(page):
             _log("editor closed ✓")
             return True
 
-    _log("click-through did not close the editor in time")
-    return not _editor_visible(page)
+    return not _editor_open(page)
 
 
 def _verify_no_longer_draft(page, title_substring: str) -> bool:
-    """After the editor closes, check Drafts filter in Shorts & Videos tabs."""
     _open_content(page)
     for tab in ("Shorts", "Videos"):
         _click_tab(page, tab)
         _click_drafts_filter(page)
         _wait_rows(page, timeout_ms=8000)
-        row = _find_row(page, title_substring)
-        if row is not None:
+        if _find_row(page, title_substring) is not None:
             _log(f"still present in {tab} Drafts")
             return False
     _log("not present as a draft anymore ✓")
@@ -289,17 +411,21 @@ def finish_drafts(title_substring: str, privacy: str = "unlisted", max_minutes: 
                 page.wait_for_timeout(RETRY_INTERVAL * 1000)
                 continue
 
-            page.wait_for_timeout(4000)
-
-            if not _editor_visible(page):
+            # Wait for the Shorts editor page/dialog
+            opened = False
+            for _ in range(15):
+                page.wait_for_timeout(1000)
+                if _editor_open(page):
+                    opened = True
+                    break
+            if not opened:
                 _log("editor did not open after row click; retrying")
                 page.wait_for_timeout(RETRY_INTERVAL * 1000)
                 continue
 
-            _log("editor opened; clicking through…")
-            ok = _click_through_editor(page)
-            if not ok:
-                _log("click-through failed; retrying later")
+            _log("editor opened; selecting visibility and saving…")
+            if not _finish_editor(page, privacy):
+                _log("could not finish editor; retrying later")
                 page.wait_for_timeout(RETRY_INTERVAL * 1000)
                 continue
 
