@@ -99,9 +99,9 @@ def run_cleanup(cfg: dict, delete_posted: bool = True,
     if not out_root.exists():
         return stats
 
-    for idx in out_root.glob("*/index.json"):
+    for idx in out_root.rglob("index.json"):
         sub = idx.parent
-        if sub.name.startswith("trim_work_"):
+        if any(p.startswith("trim_work_") for p in sub.parts) or sub == out_root:
             continue
         try:
             clips = json.loads(idx.read_text(encoding="utf-8"))
@@ -116,8 +116,6 @@ def run_cleanup(cfg: dict, delete_posted: bool = True,
             if not mp4.exists():
                 continue
 
-            # First time we see a clip with no timestamp: start the clock now,
-            # so an upgrade does not immediately wipe old existing clips.
             if not c.get("last_touched") and not c.get("posted_at"):
                 touch_clip(sub, f)
                 continue
