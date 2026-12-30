@@ -268,8 +268,14 @@ async function submitPublish(){
 }
 
 function _renderBatchErrors(errors){
-  const errBox = document.getElementById('batchErrors');
-  if (!errBox) return;
+  const parent = document.getElementById('batchStatus');
+  let errBox = document.getElementById('batchErrors');
+  if (!parent) return;
+  if (!errBox) {
+    errBox = document.createElement('div');
+    errBox.id = 'batchErrors';
+    parent.appendChild(errBox);
+  }
   if (!errors || !errors.length) {
     errBox.style.display = 'none';
     errBox.textContent = '';
@@ -289,10 +295,12 @@ async function pollBatchStatus(){
     const r = await fetch('/api/publish_status');
     const s = await r.json();
     const el = document.getElementById('batchStatus');
+    const txtEl = document.getElementById('batchStatusText') || el;
+    if (!el) return;
     if (s.busy) {
       el.style.display = 'block';
       el.style.color = 'var(--acc)';
-      el.textContent = `Publishing ${s.done}/${s.total} — ${s.current || 'working…'}`;
+      txtEl.textContent = `Publishing ${s.done}/${s.total} — ${s.current || 'working…'}`;
       _renderBatchErrors(s.errors || []);
       setTimeout(pollBatchStatus, 2500);
     } else if (s.total > 0) {
@@ -302,9 +310,9 @@ async function pollBatchStatus(){
       const ok = s.succeeded != null ? s.succeeded : (s.total - (s.failed || 0));
       const bad = s.failed != null ? s.failed : ((s.errors || []).length ? 1 : 0);
       if (hasErrors) {
-        el.textContent = `Batch finished: ${ok} succeeded, ${bad} failed (${(s.errors || []).length} errors)`;
+        txtEl.textContent = `Batch finished: ${ok} succeeded, ${bad} failed (${(s.errors || []).length} errors)`;
       } else {
-        el.textContent = `Batch finished: ${ok}/${s.total} published`;
+        txtEl.textContent = `Batch finished: ${ok}/${s.total} published`;
       }
       _renderBatchErrors(s.errors || []);
       setTimeout(() => location.reload(), 4000);
@@ -651,20 +659,25 @@ def _has_audio_stream(video: Path) -> bool:
 
 
 def _probe_video_info(video: Path) -> tuple[int, int, float]:
+    """Return (width, height, duration). Falls back to stream duration if format missing."""
     try:
         out = subprocess.check_output(
             [
                 "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height:format=duration",
+                "-show_entries", "stream=width,height,duration:format=duration",
                 "-of", "json", str(video),
             ],
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         data = json.loads(out)
         streams = data.get("streams") or []
         w = int(streams[0].get("width", 1080)) if streams else 1080
         h = int(streams[0].get("height", 1920)) if streams else 1920
         dur = _safe_float((data.get("format") or {}).get("duration"), 0.0)
+        if dur <= 0 and streams:
+            dur = _safe_float(streams[0].get("duration"), 0.0)
         return w, h, dur
     except Exception:
         return 1080, 1920, 0.0
@@ -684,56 +697,86 @@ def _resolve_candidate_path(val: str, out_dir: Path, repo_root: Path) -> Path | 
     return None
 
 
-def _find_source_video(cfg: dict, out_dir: Path, meta: dict) -> Path:
+def _find_source_video(cfg: dict, out_dir: Path, meta: dict, min_duration: float = 0.0) -> Path:
+    """Locate the original full source video. Probes candidates and picks the longest."""
     out_root = Path(cfg.get("output_dir", "output")).resolve()
     repo_root = out_root.parent
-
     candidates: list[Path] = []
+
+    def _add(p: Path | None):
+        if not p:
+            return
+        try:
+            rp = p.resolve()
+            if rp.exists() and rp.is_file() and rp not in candidates:
+                candidates.append(rp)
+        except Exception:
+            pass
+
+    # 1) Paths referenced in clip/meta JSON
     for key in ("video", "source_path", "video_path", "local_file", "source", "input"):
         val = meta.get(key)
         if val:
             resolved = _resolve_candidate_path(val, out_dir, repo_root)
-            if resolved and resolved.exists():
-                candidates.append(resolved)
-                if resolved.name.endswith(".video.mp4"):
-                    merged = resolved.with_name(resolved.name.replace(".video.mp4", ".mp4"))
-                    if merged.exists() and merged.stat().st_size > 0:
-                        candidates.append(merged.resolve())
+            _add(resolved)
+            if resolved and resolved.name.endswith(".video.mp4"):
+                merged = resolved.with_name(resolved.name.replace(".video.mp4", ".mp4"))
+                _add(merged)
 
+    # 2) Common filenames inside out_dir
     for name in ("source.mp4", "video.mp4", "input.mp4", "original.mp4", "src.mp4", "download.mp4"):
-        p = out_dir / name
-        if p.exists() and p.stat().st_size > 0:
-            candidates.append(p.resolve())
+        _add(out_dir / name)
 
+    # 3) Any mp4 in out_dir that isn't a rendered clip
+    for p in out_dir.glob("*.mp4"):
+        if "clip_" not in p.name.lower():
+            _add(p)
+
+    # 4) Matching files in .work/downloads (all of them, merged + .video.mp4)
     dl = _find_downloads_dir(cfg, out_dir)
     if dl:
         target_slug = _norm_slug(out_dir.name)
         tail = target_slug.split("youtube_", 1)[-1] if "youtube_" in target_slug else target_slug
-        video_files = [
-            p for p in dl.iterdir()
-            if p.is_file() and p.suffix.lower() in (".mp4", ".mkv", ".mov", ".webm", ".m4v")
-        ]
-        matches = [p for p in video_files if tail and tail in _norm_slug(p.stem)]
-        if matches:
-            non_video_only = [p for p in matches if not p.name.lower().endswith(".video.mp4")]
-            pick_pool = non_video_only or matches
-            pick_pool.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            candidates.extend(p.resolve() for p in pick_pool[:2])
+        for p in dl.iterdir():
+            if not p.is_file() or p.suffix.lower() not in (".mp4", ".mkv", ".mov", ".webm", ".m4v"):
+                continue
+            stem_slug = _norm_slug(p.stem)
+            if (tail and tail in stem_slug) or (target_slug and target_slug in stem_slug):
+                _add(p)
 
-    for p in out_dir.glob("*.mp4"):
-        if "clip_" not in p.name.lower() and p.name.lower() not in ("source.mp4", "video.mp4"):
-            candidates.append(p.resolve())
+    if not candidates:
+        raise FileNotFoundError(
+            f"Could not locate source video for {out_dir}. "
+            f"Place source.mp4 in that folder or add a 'source_path'/'video' key in meta.json."
+        )
 
+    # Probe all candidates and pick the best: prefer ones long enough for the clip
+    # and with audio; among those, pick the longest.
+    scored = []
     for c in candidates:
-        if _has_audio_stream(c):
-            return c
-    if candidates:
-        return candidates[0]
+        w, h, dur = _probe_video_info(c)
+        has_audio = _has_audio_stream(c)
+        scored.append((c, dur, has_audio))
+        print(
+            f"[dashboard] source candidate: {c.name} dur={dur:.2f}s audio={has_audio}",
+            flush=True,
+        )
 
-    raise FileNotFoundError(
-        f"Could not locate source video for {out_dir}. "
-        f"Place source.mp4 in that folder or add a 'source_path'/'video' key in meta.json."
-    )
+    long_enough = [x for x in scored if x[1] >= min_duration - 0.5 and x[1] > 0]
+    pool = long_enough or scored
+
+    # Prefer audio-bearing full file; then longest duration
+    pool.sort(key=lambda x: (1 if x[2] else 0, x[1]), reverse=True)
+    chosen = pool[0][0]
+
+    if min_duration > 0 and pool[0][1] < min_duration - 0.5:
+        print(
+            f"[dashboard] WARNING: longest source {chosen.name} is only {pool[0][1]:.2f}s "
+            f"but clip needs up to {min_duration:.2f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+    return chosen
 
 
 def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: float,
@@ -1075,44 +1118,39 @@ def trim_clip(
     if clip is None:
         raise ValueError(f"Clip file '{file}' not found in index.json")
 
-    meta = _load_meta(out_dir_p, clip=clip, file=file)
-    source_video = _find_source_video(cfg, out_dir_p, meta)
-    probed_w, probed_h, probed_dur = _probe_video_info(source_video)
-
-    width = int(meta.get("width") or meta.get("video_width") or probed_w)
-    height = int(meta.get("height") or meta.get("video_height") or probed_h)
-
-    # Trust ffprobe on the actual source video first.
-    # "duration" inside clip_XX.json can be the clip's own duration, not the source video's.
-    dur = probed_dur
-    if dur <= 0:
-        dur = _safe_float(
-            meta.get("source_duration")
-            or meta.get("video_duration")
-            or meta.get("total_duration"),
-            0.0,
-        )
-
     new_start = max(0.0, _safe_float(new_start, _safe_float(clip.get("start"), 0.0)))
     new_end = _safe_float(new_end, _safe_float(clip.get("end"), new_start + 1.0))
-
-    # Only clamp new_end if dur is a valid source video length (must be > new_start).
-    if dur > 0 and dur > new_start:
-        new_end = min(dur, new_end)
-
     if new_end - new_start < 0.5:
         raise ValueError(
             f"Clip duration must be at least 0.5 seconds "
-            f"(got start={new_start:.2f}, end={new_end:.2f}, source_dur={dur:.2f})"
+            f"(got start={new_start:.2f}, end={new_end:.2f})"
         )
+
+    meta = _load_meta(out_dir_p, clip=clip, file=file)
+    source_video = _find_source_video(cfg, out_dir_p, meta, min_duration=new_end)
+    probed_w, probed_h, probed_dur = _probe_video_info(source_video)
+
+    if probed_dur > 0 and probed_dur < new_end - 0.5:
+        raise RuntimeError(
+            f"Source video '{source_video.name}' is only {probed_dur:.2f}s long, "
+            f"which cannot render up to {new_end:.2f}s. "
+            f"Check .work/downloads for the full video file."
+        )
+
+    width = int(meta.get("width") or meta.get("video_width") or probed_w)
+    height = int(meta.get("height") or meta.get("video_height") or probed_h)
+    dur = probed_dur
 
     detail = _load_clip_detail(out_dir_p, file)
     fallback_text = str(detail.get("transcript") or clip.get("transcript") or "")
 
     prefer_lang = "en" if lang == "en" else (lang if lang not in ("original", "hinglish") else None)
     all_words = _load_full_words(cfg, out_dir_p, clip, prefer_lang=prefer_lang)
-    print(f"[dashboard] trim {file}: start={new_start:.2f} end={new_end:.2f} lang={lang} "
-          f"source={source_video.name} source_dur={dur:.2f} existing_words={len(all_words)}", flush=True)
+    print(
+        f"[dashboard] trim {file}: start={new_start:.2f} end={new_end:.2f} lang={lang} "
+        f"source={source_video.name} source_dur={dur:.2f} existing_words={len(all_words)}",
+        flush=True,
+    )
 
     new_words, eff_lang = _prepare_words_for_language(
         cfg=cfg,
@@ -1186,21 +1224,44 @@ def trim_clip(
         **(cfg.get("video") or {}),
     }
 
-    render_mod.render(
-        clip=updated_clip,
-        src_info={"width": width, "height": height, "duration": dur},
-        video=source_video,
-        cfg=render_cfg,
-        out_path=out_path,
-        work=work_dir,
-    )
+    # Render to a temp file first so a failed/empty render never destroys the good clip
+    tmp_out = out_dir_p / f".tmp_{Path(file).stem}.mp4"
+    try:
+        render_mod.render(
+            clip=updated_clip,
+            src_info={"width": width, "height": height, "duration": dur},
+            video=source_video,
+            cfg=render_cfg,
+            out_path=tmp_out,
+            work=work_dir,
+        )
+    except Exception:
+        try:
+            tmp_out.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+    # Verify temp output is non-empty and has duration >= 0.5s before replacing original
+    _, _, tmp_dur = _probe_video_info(tmp_out)
+    if tmp_out.stat().st_size < 1000 or tmp_dur < 0.5:
+        try:
+            tmp_out.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"Render produced an empty clip (duration={tmp_dur:.2f}s). "
+            f"Source: {source_video.name} ({dur:.2f}s), start={new_start:.2f}, end={new_end:.2f}"
+        )
+
+    tmp_out.replace(out_path)
 
     _update_clip_files(out_dir_p, file, new_start, new_end, new_words, lang=eff_lang)
     try:
         cleanup_mod.touch_clip(out_dir_p, file)
     except Exception:
         pass
-    print(f"[dashboard] rendered {out_path.name} with {len(new_words)} caption words", flush=True)
+    print(f"[dashboard] rendered {out_path.name} with {len(new_words)} caption words ({tmp_dur:.2f}s)", flush=True)
 
     if creators is not None:
         build(cfg, con, creators)
@@ -1512,72 +1573,6 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
 <style>{CSS}</style></head><body>
 <header><h1>clip<span>cutter</span> tracker</h1><div class="sub">updated {time.strftime('%d %b %Y, %H:%M')}</div>
 <div class="stats"><div class="stat"><b>{len(creators_list)}</b><small>creators</small></div>
-<div class="stat"><b>{n_done}</b><small>videos clipped</small></div><div class="stat"><b>{n_clips}</b><small>clips ready</small></div>
-<div class="stat"><b>{n_queue}</b><small>in queue</small></div><div class="stat"><b>{n_fail}</b><small>failed</small></div></div>
-<div style="margin-top:12px;"><button class="btn-sm" onclick="cleanNow()">Clean old clips (posted + 14d stale)</button></div>
-<div id="batchStatus"><span id="batchStatusText"></span><div id="batchErrors" style="display:none;"></div></div></header>
-<main>
-<h2>Best clips (highest virality first)</h2>
-<div class="batch-bar">
-  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-    <input id="selAll" type="checkbox" onchange="toggleSelectAll(this)"> Select all
-  </label>
-  <span id="selCount" class="info">0 selected</span>
-  <button id="btnPublishSel" onclick="openBatchPublish()" disabled>Publish selected</button>
-</div>
-{'<div class="clips">' + ''.join(clip_html) + '</div>' if clip_html else '<div class="empty">no clips yet: run <code>clipcutter track</code></div>'}
-<h2>Creators</h2><div class="creators">{''.join(cr_html) or '<div class="empty">add one: clipcutter add &lt;channel url&gt;</div>'}</div>
-<h2>Videos</h2><table><tr><th>status</th><th>creator</th><th>video</th><th>length</th><th>clips</th><th>updated</th></tr>{''.join(rows)}</table>
-</main>
-
-<div id="pubModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:999;align-items:center;justify-content:center;">
-  <div style="background:#15151d;border:1px solid #262633;border-radius:14px;padding:18px;width:440px;max-width:92vw;">
-    <h3 style="margin:0 0 10px;">Publish clip(s)</h3>
-    <label style="display:block;font-size:12px;color:#8b8b9a;margin:8px 0 2px;">Platforms</label>
-    <div style="display:flex;gap:12px;flex-wrap:wrap;">
-      <label><input type="checkbox" name="platform" value="youtube" checked> YouTube</label>
-      <label><input type="checkbox" name="platform" value="tiktok"> TikTok</label>
-      <label><input type="checkbox" name="platform" value="instagram"> Instagram</label>
-    </div>
-    <div id="pubPerClipWrap" style="display:none;margin-top:10px;">
-      <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
-        <input id="pubPerClip" type="checkbox" checked> Use each clip's own hook &amp; post caption
-      </label>
-    </div>
-    <div id="pubTitleWrap">
-      <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Title</label>
-      <input id="pubTitle" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;">
-    </div>
-    <div id="pubDescWrap">
-      <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Description</label>
-      <textarea id="pubDesc" rows="3" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;"></textarea>
-    </div>
-    <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Privacy</label>
-    <select id="pubPrivacy" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;">
-      <option value="unlisted">Unlisted</option>
-      <option value="private">Private</option>
-      <option value="public">Public</option>
-    </select>
-    <label style="display:flex;gap:6px;align-items:center;margin-top:12px;font-size:13px;">
-      <input id="pubDelete" type="checkbox" checked> Delete local file after posting
-    </label>
-    <div id="pubStatus" style="font-size:12px;color:#8b8b9a;margin-top:10px;"></div>
-    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">
-      <button class="btn-sm" onclick="closePublish()">Cancel</button>
-      <button id="pubGo" class="apply" onclick="submitPublish()">Publish</button>
-    </div>
-  </div>
-</div>
-
-<script>{JS}</script></body></html>"""
-    page.write_text(body, encoding="utf-8")
-    return page.resolve()
-
-    body = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipCutter Tracker</title>
-<style>{CSS}</style></head><body>
-<header><h1>clip<span>cutter</span> tracker</h1><div class="sub">updated {time.strftime('%d %b %Y, %H:%M')}</div>
-<div class="stats"><div class="stat"><b>{len(creators)}</b><small>creators</small></div>
 <div class="stat"><b>{n_done}</b><small>videos clipped</small></div><div class="stat"><b>{n_clips}</b><small>clips ready</small></div>
 <div class="stat"><b>{n_queue}</b><small>in queue</small></div><div class="stat"><b>{n_fail}</b><small>failed</small></div></div>
 <div style="margin-top:12px;"><button class="btn-sm" onclick="cleanNow()">Clean old clips (posted + 14d stale)</button></div>
