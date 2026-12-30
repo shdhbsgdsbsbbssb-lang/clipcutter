@@ -1209,9 +1209,13 @@ def _scan_output_clips(cfg: dict) -> list[dict]:
     if not out_root.exists():
         return clips
 
-    for idx in sorted(out_root.glob("*/index.json")):
+    for idx in sorted(out_root.rglob("index.json")):
         sub = idx.parent
-        if sub.name.startswith("trim_work_"):
+        # skip temp work dirs at any depth
+        if any(p.startswith("trim_work_") for p in sub.parts):
+            continue
+        # skip the top-level dashboard output dir
+        if sub == out_root:
             continue
         try:
             items = json.loads(idx.read_text(encoding="utf-8"))
@@ -1219,6 +1223,15 @@ def _scan_output_clips(cfg: dict) -> list[dict]:
                 continue
         except Exception:
             continue
+
+        # creator = folder directly under output if nested (e.g. output/Jynxzi/youtube_x)
+        try:
+            rel_parts = sub.relative_to(out_root).parts
+        except Exception:
+            rel_parts = (sub.name,)
+
+        creator_name = rel_parts[0] if len(rel_parts) > 1 else sub.name
+        video_name = rel_parts[-1]
 
         for c in items:
             if not isinstance(c, dict) or not c.get("file"):
@@ -1233,8 +1246,8 @@ def _scan_output_clips(cfg: dict) -> list[dict]:
             c_copy = dict(c)
             c_copy["_path"] = rel
             c_copy["_out_dir"] = str(sub.resolve())
-            c_copy.setdefault("_creator", sub.name)
-            c_copy.setdefault("_video", sub.name)
+            c_copy.setdefault("_creator", creator_name)
+            c_copy.setdefault("_video", video_name)
             clips.append(c_copy)
 
     return clips
