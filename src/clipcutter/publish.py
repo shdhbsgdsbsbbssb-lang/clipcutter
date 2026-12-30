@@ -6,11 +6,19 @@ import platform
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 _YT_LOCK = threading.Lock()
 
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+
+def _utf8_env() -> dict:
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
 
 
 def publish_youtube(
@@ -41,8 +49,17 @@ def publish_youtube(
     if platform.system() == "Windows":
         cmd = ["cmd", "/c", *cmd]
 
+    env = _utf8_env()
+
     with _YT_LOCK:
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
         combined = (result.stdout or "") + "\n" + (result.stderr or "")
 
         if result.returncode == 0:
@@ -59,17 +76,35 @@ def publish_youtube(
             ]
             if wait_finisher:
                 print(f"[publish] waiting for draft_finisher: {title[:50]}", flush=True)
-                subprocess.run(fin_cmd, check=False)
+                fin_res = subprocess.run(
+                    fin_cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                )
+                if fin_res.stdout:
+                    print(fin_res.stdout.strip(), flush=True)
+                if fin_res.stderr:
+                    print(fin_res.stderr.strip(), file=sys.stderr, flush=True)
+                if fin_res.returncode != 0:
+                    err = (fin_res.stderr or fin_res.stdout or "draft_finisher failed").strip()
+                    raise RuntimeError(f"Draft finisher failed: {err[-500:]}")
+                # Let Chrome release the profile lock before the next clip
+                time.sleep(2.0)
+                return {"platform": "youtube", "id": "draft_done", "url": "draft_done", "status": "published"}
             else:
                 subprocess.Popen(
                     fin_cmd,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    env=env,
                 )
-            return {"platform": "youtube", "id": "pending", "url": "pending", "status": "queued_draft"}
+                return {"platform": "youtube", "id": "pending", "url": "pending", "status": "queued_draft"}
 
         err = (result.stderr or result.stdout or "unknown error").strip()
-        raise RuntimeError(f"YouTube upload failed: {err}")
+        raise RuntimeError(f"YouTube upload failed: {err[-800:]}")
 
 
 def publish_creator_publish(
