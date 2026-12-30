@@ -853,7 +853,8 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict, min_duration: float
 
 
 def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: float,
-                       new_words: list[dict], lang: str | None = None) -> None:
+                       new_words: list[dict], lang: str | None = None,
+                      extra: dict | None = None) -> None:
     transcript = " ".join(w["w"] for w in new_words).strip() if new_words else None
     valid_words = [w for w in new_words if w["e"] > new_start - 0.5 and w["s"] < new_end + 0.5]
 
@@ -869,6 +870,7 @@ def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: floa
                     c["transcript"] = transcript
                 if lang:
                     c["lang"] = lang
+                c.update(extra or {})
                 break
         tmp = idx_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(clips_list, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -887,6 +889,7 @@ def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: floa
                     detail["transcript"] = transcript
                 if lang:
                     detail["lang"] = lang
+                detail.update(extra or {})
                 detail_path.write_text(json.dumps(detail, indent=2, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
@@ -1171,6 +1174,39 @@ def _prepare_words_for_language(
     return [], lang
 
 
+def _shift_words(words: list[dict], by: float) -> list[dict]:
+    return [{**w, "s": round(w["s"] + by, 3), "e": round(w["e"] + by, 3)} for w in words]
+
+
+def _trim_source(cfg: dict, out_dir: Path, clip: dict, file: str, meta: dict,
+                 start: float, end: float) -> tuple[Path, float]:
+    """Video to trim from, plus where it begins in the full stream.
+
+    Uses the cached video if it covers [start, end]; otherwise downloads a new section."""
+    from . import ingest, pipeline
+
+    stem = Path(file).stem
+    rec = {**clip, **_load_clip_detail(out_dir, file)}
+    video, offset = None, 0.0
+    if "start" in rec and "peak" in rec:
+        video, offset = pipeline._clip_source(rec, out_dir, stem, cfg)
+    if video:
+        dur = _probe_video_info(video)[2]
+        if start >= offset - 0.5 and end <= offset + dur + 0.5:
+            return video, offset
+
+    url = str(rec.get("source") or "")
+    if url.startswith("http"):
+        a, b = max(0.0, start - 3), end + 3
+        dest = Path(cfg["work_dir"]).resolve() / out_dir.name / stem / f"section_{int(a)}_{int(b)}.mp4"
+        print(f"[dashboard] downloading {a:.0f}-{b:.0f}s for the new length", flush=True)
+        return ingest.download_section(url, a, b, dest), a
+
+    if video:
+        return video, offset
+    return _find_source_video(cfg, out_dir, meta, min_duration=end), 0.0
+
+
 def trim_clip(
     cfg: dict,
     con: sqlite3.Connection,
@@ -1200,7 +1236,10 @@ def trim_clip(
         )
 
     meta = _load_meta(out_dir_p, clip=clip, file=file)
-    source_video = _find_source_video(cfg, out_dir_p, meta, min_duration=new_end)
+    # Clip times count from the start of the full stream. A downloaded section.mp4
+    # starts at `offset` in that stream, so file time = stream time - offset.
+    source_video, offset = _trim_source(cfg, out_dir_p, clip, file, meta, new_start, new_end)
+    local_start, local_end = new_start - offset, new_end - offset
     probed_w, probed_h, probed_dur = _probe_video_info(source_video)
 
     stream_info = _probe_streams(source_video)
@@ -1211,11 +1250,11 @@ def trim_clip(
             f"so yt-dlp produces one."
         )
 
-    if probed_dur > 0 and probed_dur < new_end - 0.5:
+    if probed_dur > 0 and probed_dur < local_end - 0.5:
         raise RuntimeError(
             f"Source video '{source_video.name}' is only {probed_dur:.2f}s long, "
-            f"which cannot render up to {new_end:.2f}s. "
-            f"Check .work/downloads for the full video file."
+            f"which ends at {offset + probed_dur:.2f}s in the stream, so it cannot "
+            f"render up to {new_end:.2f}s. Try an earlier end time."
         )
 
     width = int(meta.get("width") or meta.get("video_width") or probed_w)
@@ -1236,9 +1275,9 @@ def trim_clip(
     new_words, eff_lang = _prepare_words_for_language(
         cfg=cfg,
         source_video=source_video,
-        new_start=new_start,
-        new_end=new_end,
-        existing_words=all_words,
+        new_start=local_start,
+        new_end=local_end,
+        existing_words=_shift_words(all_words, -offset),
         fallback_text=fallback_text,
         lang=lang,
     )
@@ -1258,13 +1297,13 @@ def trim_clip(
 
     updated_clip["start"] = round(new_start, 2)
     updated_clip["end"] = round(new_end, 2)
-    updated_clip["words"] = new_words
+    updated_clip["words"] = new_words  # file time, for this render
     updated_clip["transcript"] = " ".join(w["w"] for w in new_words).strip()
 
     peak_val = _safe_float(updated_clip.get("peak"), 0.0)
-    if peak_val <= 0:
+    if not new_start <= peak_val <= new_end:
         peak_val = (new_start + new_end) / 2.0
-        updated_clip["peak"] = peak_val
+    updated_clip.update(start=local_start, end=local_end, peak=peak_val - offset)
     updated_clip["hook_start"] = 0.0
     updated_clip["hook_dur"] = 0.0
     updated_clip.setdefault("hook", updated_clip.get("hook", "") or "")
@@ -1334,8 +1373,10 @@ def trim_clip(
         )
 
     tmp_out.replace(out_path)
+    new_words = _shift_words(new_words, offset)  # back to stream time before saving
 
-    _update_clip_files(out_dir_p, file, new_start, new_end, new_words, lang=eff_lang)
+    _update_clip_files(out_dir_p, file, new_start, new_end, new_words, lang=eff_lang,
+                       extra={"video": str(source_video), "offset": offset, "peak": peak_val})
     try:
         cleanup_mod.touch_clip(out_dir_p, file)
     except Exception:
