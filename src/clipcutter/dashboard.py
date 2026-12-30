@@ -1202,20 +1202,139 @@ def trim_clip(
     }
 
 
-def _scan_output_clips(cfg: dict) -> list[dict]:
+def _scan_output_clips(cfg: dict) -> tuple[list[dict], list[dict]]:
+    """Scan output/**/index.json at any depth. Returns (clips, synthesized_videos)."""
     out_root = Path(cfg.get("output_dir", "output")).resolve()
-    clips = []
-    seen = set()
+    clips: list[dict] = []
+    videos: list[dict] = []
+    seen_clip_keys = set()
+    seen_dirs = set()
+
     if not out_root.exists():
-        return clips
+        return clips, videos
 
     for idx in sorted(out_root.rglob("index.json")):
         sub = idx.parent
-        # skip temp work dirs at any depth
-        if any(p.startswith("trim_work_") for p in sub.parts):
+        if any(part.startswith("trim_work_") for part in sub.parts):
             continue
-        # skip the top-level dashboard output dir
         if sub == out_root:
+            continue
+
+        try:
+            items = json.loads(idx.read_text(encoding="utf-8"))
+            if not isinstance(items, list) or not items:
+                continue
+        except Exception:
+            continue
+
+        sub_res = sub.resolve()
+        try:
+            rel_parts = sub_res.relative_to(out_root).parts
+        except Exception:
+            rel_parts = (sub_res.name,)
+
+        creator_from_path = rel_parts[0] if len(rel_parts) > 1 else sub_res.name
+        video_name = rel_parts[-1]
+
+        first_file = next((c.get("file") for c in items if isinstance(c, dict) and c.get("file")), "")
+        detail = _load_clip_detail(sub_res, first_file) if first_file else {}
+
+        creator = detail.get("creator") or creator_from_path
+        title = detail.get("source_title") or detail.get("title") or detail.get("source") or video_name
+        url = detail.get("source") or ""
+        dur = _safe_float(detail.get("duration") or detail.get("video_duration"), 0.0)
+        max_end = 0.0
+        clip_count = 0
+
+        for c in items:
+            if not isinstance(c, dict) or not c.get("file"):
+                continue
+            clip_count += 1
+            file = c["file"]
+            max_end = max(max_end, _safe_float(c.get("end"), 0.0))
+            key = (str(sub_res), file)
+            if key in seen_clip_keys:
+                continue
+            seen_clip_keys.add(key)
+
+            rel = os.path.relpath(sub_res / file, out_root).replace("\\", "/")
+            c_copy = dict(c)
+            c_copy["_path"] = rel
+            c_copy["_out_dir"] = str(sub_res)
+            c_copy.setdefault("_creator", creator)
+            c_copy.setdefault("_video", title)
+            clips.append(c_copy)
+
+        if dur <= 0:
+            dur = max_end
+
+        try:
+            latest_mtime = max(
+                [idx.stat().st_mtime] + [p.stat().st_mtime for p in sub_res.glob("*") if p.is_file()]
+            )
+        except Exception:
+            latest_mtime = time.time()
+
+        if str(sub_res) not in seen_dirs:
+            seen_dirs.add(str(sub_res))
+            videos.append({
+                "url": url,
+                "creator": creator,
+                "title": title,
+                "status": "done",
+                "out_dir": str(sub_res),
+                "duration": dur,
+                "clips": clip_count,
+                "error": "",
+                "first_seen": latest_mtime,
+                "updated": latest_mtime,
+                "_synthesized": True,
+            })
+
+    return clips, videos
+
+
+def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
+    out_root = Path(cfg["output_dir"]).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    page = out_root / "dashboard.html"
+
+    db_videos: list[dict] = []
+    checks: dict = {}
+    try:
+        for r in con.execute("SELECT * FROM videos ORDER BY first_seen DESC"):
+            db_videos.append(dict(r))
+        checks = {r["creator"]: dict(r) for r in con.execute("SELECT * FROM checks")}
+    except Exception:
+        db_videos = []
+        checks = {}
+
+    scan_clips, discovered_videos = _scan_output_clips(cfg)
+
+    # Merge discovered output videos with DB videos by resolved out_dir
+    videos = list(db_videos)
+    seen_out_dirs = set()
+    for v in videos:
+        od = v.get("out_dir")
+        if od:
+            try:
+                seen_out_dirs.add(str(Path(od).resolve()))
+            except Exception:
+                pass
+    for dv in discovered_videos:
+        if dv["out_dir"] not in seen_out_dirs:
+            videos.append(dv)
+            seen_out_dirs.add(dv["out_dir"])
+
+    clips = []
+    seen_clip_keys = set()
+
+    for v in videos:
+        if v.get("status") != "done" or not v.get("out_dir"):
+            continue
+        sub = Path(v["out_dir"]).resolve()
+        idx = sub / "index.json"
+        if not idx.exists():
             continue
         try:
             items = json.loads(idx.read_text(encoding="utf-8"))
@@ -1224,113 +1343,98 @@ def _scan_output_clips(cfg: dict) -> list[dict]:
         except Exception:
             continue
 
-        # creator = folder directly under output if nested (e.g. output/Jynxzi/youtube_x)
         try:
             rel_parts = sub.relative_to(out_root).parts
         except Exception:
             rel_parts = (sub.name,)
-
-        creator_name = rel_parts[0] if len(rel_parts) > 1 else sub.name
-        video_name = rel_parts[-1]
+        creator_name = v.get("creator") or (rel_parts[0] if len(rel_parts) > 1 else sub.name)
+        video_title = v.get("title") or rel_parts[-1]
 
         for c in items:
             if not isinstance(c, dict) or not c.get("file"):
                 continue
-            file = c["file"]
-            key = (str(sub.resolve()), file)
-            if key in seen:
+            key = (str(sub), c["file"])
+            if key in seen_clip_keys:
                 continue
-            seen.add(key)
-
-            rel = os.path.relpath(sub / file, out_root).replace("\\", "/")
-            c_copy = dict(c)
-            c_copy["_path"] = rel
-            c_copy["_out_dir"] = str(sub.resolve())
-            c_copy.setdefault("_creator", creator_name)
-            c_copy.setdefault("_video", video_name)
-            clips.append(c_copy)
-
-    return clips
-
-
-def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
-    out_root = Path(cfg["output_dir"]).resolve()
-    out_root.mkdir(parents=True, exist_ok=True)
-    page = out_root / "dashboard.html"
-
-    videos = []
-    checks = {}
-    try:
-        videos = con.execute("SELECT * FROM videos ORDER BY first_seen DESC").fetchall()
-        checks = {r["creator"]: r for r in con.execute("SELECT * FROM checks")}
-    except Exception:
-        videos = []
-        checks = {}
-
-    clips = []
-    seen = set()
-    for v in videos:
-        if v["status"] != "done" or not v["out_dir"]:
-            continue
-        sub = Path(v["out_dir"])
-        idx = sub / "index.json"
-        if not idx.exists():
-            continue
-        try:
-            items = json.loads(idx.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        for c in items:
-            if not isinstance(c, dict) or not c.get("file"):
-                continue
-            key = (str(sub.resolve()), c["file"])
-            if key in seen:
-                continue
-            seen.add(key)
+            seen_clip_keys.add(key)
             c["_path"] = os.path.relpath(sub / c["file"], out_root).replace("\\", "/")
-            c["_creator"] = v["creator"]
-            c["_video"] = v["title"]
-            c["_out_dir"] = str(sub.resolve())
+            c["_creator"] = creator_name
+            c["_video"] = video_title
+            c["_out_dir"] = str(sub)
             clips.append(c)
 
-    for c in _scan_output_clips(cfg):
+    for c in scan_clips:
         key = (str(Path(c["_out_dir"]).resolve()), c["file"])
-        if key in seen:
+        if key in seen_clip_keys:
             continue
-        seen.add(key)
+        seen_clip_keys.add(key)
         clips.append(c)
 
     clips.sort(key=lambda c: -(c.get("virality") or 0))
 
+    # Merge provided creators with any creator names discovered in videos/clips
+    creators_list = [dict(c) for c in (creators or []) if isinstance(c, dict) and c.get("name")]
+    existing_creator_names = {c["name"] for c in creators_list}
+
+    for v in videos:
+        cname = v.get("creator")
+        if cname and cname not in existing_creator_names:
+            existing_creator_names.add(cname)
+            url = v.get("url") or ""
+            creators_list.append({
+                "name": cname,
+                "url": url,
+                "platform": "youtube" if "youtube" in url.lower() else "",
+                "permission": False,
+            })
+
+    for c in clips:
+        cname = c.get("_creator")
+        if cname and cname not in existing_creator_names:
+            existing_creator_names.add(cname)
+            creators_list.append({
+                "name": cname,
+                "url": "",
+                "platform": "",
+                "permission": False,
+            })
+
     n_clips = len(clips)
-    n_done = sum(1 for v in videos if v["status"] == "done")
-    n_queue = sum(1 for v in videos if v["status"] in ("new", "processing"))
-    n_fail = sum(1 for v in videos if v["status"] == "failed")
+    n_done = sum(1 for v in videos if v.get("status") == "done")
+    n_queue = sum(1 for v in videos if v.get("status") in ("new", "processing"))
+    n_fail = sum(1 for v in videos if v.get("status") == "failed")
 
     cr_html = []
-    for c in creators:
+    for c in creators_list:
         ck = checks.get(c["name"])
-        mine = [v for v in videos if v["creator"] == c["name"]]
+        mine = [v for v in videos if v.get("creator") == c["name"]]
         perm = '<span class="pill ok">permission ✓</span>' if c.get("permission") else '<span class="pill no">no permission yet</span>'
-        err = f'<span class="pill err">check failed</span>' if ck and ck["error"] else ""
+        err = f'<span class="pill err">check failed</span>' if ck and ck.get("error") else ""
+        cr_url = c.get("url") or ""
+        name_html = (
+            f'<a href="{_e(cr_url)}" target="_blank">{_e(c["name"])}</a>'
+            if cr_url else f'<b>{_e(c["name"])}</b>'
+        )
         cr_html.append(
-            f'<div class="cr"><a href="{_e(c["url"])}" target="_blank">{_e(c["name"])}</a><br>'
+            f'<div class="cr">{name_html}<br>'
             f'<span class="pill">{_e(c.get("platform", ""))}</span>{perm}{err}'
-            f'<div class="sub" style="margin-top:6px">{sum(1 for v in mine if v["status"] == "done")} clipped · '
-            f'{sum(v["clips"] or 0 for v in mine)} clips · checked {_ago(ck["at"] if ck else None)}</div></div>'
+            f'<div class="sub" style="margin-top:6px">{sum(1 for v in mine if v.get("status") == "done")} clipped · '
+            f'{sum(int(v.get("clips") or 0) for v in mine)} clips · checked {_ago(ck.get("at") if ck else None)}</div></div>'
         )
 
     rows = []
     for v in videos[:60]:
-        if v["status"] == "skipped":
+        if v.get("status") == "skipped":
             continue
-        cls = {"done": "ok", "failed": "err", "new": "", "processing": "no"}.get(v["status"], "")
-        dur = f'{int(v["duration"] or 0) // 3600}h{int(v["duration"] or 0) % 3600 // 60:02d}m' if v["duration"] else ""
+        cls = {"done": "ok", "failed": "err", "new": "", "processing": "no"}.get(v.get("status"), "")
+        vdur = _safe_float(v.get("duration"), 0.0)
+        dur = f'{int(vdur) // 3600}h{int(vdur) % 3600 // 60:02d}m' if vdur else ""
+        err_txt = v.get("error") or ""
         rows.append(
-            f'<tr><td><span class="pill {cls}">{_e(v["status"])}</span></td><td>{_e(v["creator"])}</td>'
-            f'<td><a href="{_e(v["url"])}" target="_blank">{_e(v["title"])}</a>'
-            f'{"<div class=cap>" + _e(v["error"]) + "</div>" if v["error"] else ""}</td>'
-            f'<td>{dur}</td><td>{v["clips"] or ""}</td><td class="sub">{_ago(v["updated"])}</td></tr>'
+            f'<tr><td><span class="pill {cls}">{_e(v.get("status", ""))}</span></td><td>{_e(v.get("creator", ""))}</td>'
+            f'<td><a href="{_e(v.get("url", ""))}" target="_blank">{_e(v.get("title", ""))}</a>'
+            f'{"<div class=cap>" + _e(err_txt) + "</div>" if err_txt else ""}</td>'
+            f'<td>{dur}</td><td>{v.get("clips") or ""}</td><td class="sub">{_ago(v.get("updated"))}</td></tr>'
         )
 
     clip_html = []
@@ -1389,6 +1493,72 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
             f'<button class="apply" onclick="applyTrim(this)">Re-render clip</button>'
             f'<span class="status"></span></div></div></div>'
         )
+
+    body = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipCutter Tracker</title>
+<style>{CSS}</style></head><body>
+<header><h1>clip<span>cutter</span> tracker</h1><div class="sub">updated {time.strftime('%d %b %Y, %H:%M')}</div>
+<div class="stats"><div class="stat"><b>{len(creators_list)}</b><small>creators</small></div>
+<div class="stat"><b>{n_done}</b><small>videos clipped</small></div><div class="stat"><b>{n_clips}</b><small>clips ready</small></div>
+<div class="stat"><b>{n_queue}</b><small>in queue</small></div><div class="stat"><b>{n_fail}</b><small>failed</small></div></div>
+<div style="margin-top:12px;"><button class="btn-sm" onclick="cleanNow()">Clean old clips (posted + 14d stale)</button></div>
+<div id="batchStatus"><span id="batchStatusText"></span><div id="batchErrors" style="display:none;"></div></div></header>
+<main>
+<h2>Best clips (highest virality first)</h2>
+<div class="batch-bar">
+  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+    <input id="selAll" type="checkbox" onchange="toggleSelectAll(this)"> Select all
+  </label>
+  <span id="selCount" class="info">0 selected</span>
+  <button id="btnPublishSel" onclick="openBatchPublish()" disabled>Publish selected</button>
+</div>
+{'<div class="clips">' + ''.join(clip_html) + '</div>' if clip_html else '<div class="empty">no clips yet: run <code>clipcutter track</code></div>'}
+<h2>Creators</h2><div class="creators">{''.join(cr_html) or '<div class="empty">add one: clipcutter add &lt;channel url&gt;</div>'}</div>
+<h2>Videos</h2><table><tr><th>status</th><th>creator</th><th>video</th><th>length</th><th>clips</th><th>updated</th></tr>{''.join(rows)}</table>
+</main>
+
+<div id="pubModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:999;align-items:center;justify-content:center;">
+  <div style="background:#15151d;border:1px solid #262633;border-radius:14px;padding:18px;width:440px;max-width:92vw;">
+    <h3 style="margin:0 0 10px;">Publish clip(s)</h3>
+    <label style="display:block;font-size:12px;color:#8b8b9a;margin:8px 0 2px;">Platforms</label>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;">
+      <label><input type="checkbox" name="platform" value="youtube" checked> YouTube</label>
+      <label><input type="checkbox" name="platform" value="tiktok"> TikTok</label>
+      <label><input type="checkbox" name="platform" value="instagram"> Instagram</label>
+    </div>
+    <div id="pubPerClipWrap" style="display:none;margin-top:10px;">
+      <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+        <input id="pubPerClip" type="checkbox" checked> Use each clip's own hook &amp; post caption
+      </label>
+    </div>
+    <div id="pubTitleWrap">
+      <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Title</label>
+      <input id="pubTitle" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;">
+    </div>
+    <div id="pubDescWrap">
+      <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Description</label>
+      <textarea id="pubDesc" rows="3" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;"></textarea>
+    </div>
+    <label style="display:block;font-size:12px;color:#8b8b9a;margin:10px 0 2px;">Privacy</label>
+    <select id="pubPrivacy" style="width:100%;background:#0b0b10;color:#ececf1;border:1px solid #262633;border-radius:6px;padding:6px;">
+      <option value="unlisted">Unlisted</option>
+      <option value="private">Private</option>
+      <option value="public">Public</option>
+    </select>
+    <label style="display:flex;gap:6px;align-items:center;margin-top:12px;font-size:13px;">
+      <input id="pubDelete" type="checkbox" checked> Delete local file after posting
+    </label>
+    <div id="pubStatus" style="font-size:12px;color:#8b8b9a;margin-top:10px;"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">
+      <button class="btn-sm" onclick="closePublish()">Cancel</button>
+      <button id="pubGo" class="apply" onclick="submitPublish()">Publish</button>
+    </div>
+  </div>
+</div>
+
+<script>{JS}</script></body></html>"""
+    page.write_text(body, encoding="utf-8")
+    return page.resolve()
 
     body = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipCutter Tracker</title>
