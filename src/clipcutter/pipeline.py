@@ -241,8 +241,8 @@ def rerender(out_dir: str, cfg: dict) -> None:
     words = ingest.caption_words(subs[0]) if subs else []
     for rec_path in sorted(out.glob("clip_*.json")):
         rec = json.loads(rec_path.read_text())
-        section = work / rec_path.stem / "section.mp4"
-        if not section.exists():
+        section, a = _clip_source(rec, out, rec_path.stem, cfg)
+        if not section:
             log(f"{rec_path.stem}: no cached section, skipped")
             continue
         start, end, peak = rec["start"], rec["end"], rec["peak"]
@@ -253,7 +253,6 @@ def rerender(out_dir: str, cfg: dict) -> None:
             log(f"{rec_path.stem}: no caption words found, rendering without captions")
         clip = {"start": start, "end": end, "peak": peak, "hook_start": hook_start, "hook_dur": hook_dur,
                 "words": clip_words, "hook": rec["hook"]}
-        a = max(0.0, min(start, hook_start) - 3)
         shifted = _shift(clip, a)
         mp4 = out / f"{rec_path.stem}.mp4"
         render.render(shifted, analyze.probe(section), section, cfg, mp4, work / rec_path.stem)
