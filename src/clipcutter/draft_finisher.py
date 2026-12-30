@@ -1,8 +1,8 @@
 """Background worker: publish YouTube Studio drafts once checks finish.
 
-Handles Shorts + Videos tabs, opens the draft editor, selects the requested
-visibility radio (Private/Unlisted/Public), clicks Done/Publish, logs success,
-and closes the browser automatically.
+Handles Shorts + Videos tabs, opens the draft editor, selects and verifies
+the requested visibility radio (Private/Unlisted/Public), clicks Done/Publish,
+logs success, and closes the browser automatically.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from playwright.sync_api import sync_playwright
 PROFILE_DIR = r"C:\Users\kaisc\yt-auto"
 RETRY_INTERVAL = 25
 MAX_TOTAL_MINUTES = 45
+CHECKS_WAIT_SECONDS = 180
 ROW_SELECTOR = "ytcp-video-row, ytcp-video-row-model, ytcp-shorts-row"
 
 
@@ -142,7 +143,6 @@ def _click_row(page, row) -> bool:
 
 
 def _editor_open(page) -> bool:
-    """True if the Shorts/Videos editor UI is open."""
     try:
         url = page.url
         if "udvid=" in url or ("/video/" in url and "/edit" in url):
@@ -251,35 +251,104 @@ def _advance_to_visibility(page, max_clicks: int = 6) -> None:
             page.wait_for_timeout(1500)
 
 
+def _wait_for_checks_if_needed(page, privacy: str) -> None:
+    """Public visibility can be blocked while YouTube checks are still running."""
+    if privacy != "public":
+        return
+    deadline = time.time() + CHECKS_WAIT_SECONDS
+    while time.time() < deadline:
+        try:
+            body = page.inner_text("body", timeout=3000)
+        except Exception:
+            body = ""
+        if re.search(r"Checks complete|No issues found", body, re.I):
+            _log("checks complete")
+            return
+        page.wait_for_timeout(4000)
+    _log("checks wait timed out; continuing")
+
+
+def _is_radio_checked(el) -> bool:
+    try:
+        return bool(el.evaluate(
+            "el => !!(el.checked || el.hasAttribute('checked') || "
+            "el.getAttribute('aria-checked') === 'true' || "
+            "(el.querySelector && el.querySelector('tp-yt-paper-radio-button') && "
+            "el.querySelector('tp-yt-paper-radio-button').hasAttribute('checked')))"
+        ))
+    except Exception:
+        return False
+
+
 def _select_visibility(page, privacy: str) -> bool:
     label = {"unlisted": "Unlisted", "public": "Public", "private": "Private"}.get(
         privacy.lower(), "Unlisted"
     )
     _advance_to_visibility(page)
+    _wait_for_checks_if_needed(page, privacy.lower())
 
-    for sel in _radio_selectors(label):
-        try:
-            el = page.locator(sel).first
-            if el.count():
+    for attempt in range(1, 4):
+        for sel in _radio_selectors(label):
+            try:
+                loc = page.locator(sel)
+                if loc.count() == 0:
+                    continue
+                el = loc.first
                 try:
                     el.scroll_into_view_if_needed(timeout=3000)
                 except Exception:
                     pass
-                el.click(timeout=5000)
-                page.wait_for_timeout(1200)
-                _log(f"selected visibility radio: {label}")
-                return True
-        except Exception:
-            continue
 
-    try:
-        page.get_by_text(label, exact=True).first.click(timeout=5000)
-        page.wait_for_timeout(1200)
-        _log(f"selected visibility via text: {label}")
-        return True
-    except Exception as e:
-        _log(f"failed to select visibility {label}: {e}")
-        return False
+                # Try normal click, then force click, then inner radio container
+                try:
+                    el.click(timeout=5000)
+                except Exception:
+                    try:
+                        el.click(timeout=5000, force=True)
+                    except Exception:
+                        try:
+                            el.locator("#radioContainer").first.click(timeout=4000, force=True)
+                        except Exception:
+                            page.get_by_text(label, exact=True).first.click(timeout=4000, force=True)
+
+                page.wait_for_timeout(1500)
+
+                if _is_radio_checked(el):
+                    _log(f"selected visibility radio: {label} (verified)")
+                    return True
+
+                # Also check if page text indicates selection or if Done became enabled
+                try:
+                    body = page.inner_text("body", timeout=2000)
+                    if re.search(rf"{label}.*(Anyone|Everyone|Only you)", body, re.I):
+                        # Radio clicked; check if error banner disappeared
+                        if "You need to choose a visibility setting" not in body:
+                            _log(f"selected visibility radio: {label} (banner cleared)")
+                            return True
+                except Exception:
+                    pass
+            except Exception:
+                continue
+
+        # Fallback exact text click
+        try:
+            txt_el = page.get_by_text(label, exact=True).first
+            txt_el.click(timeout=5000, force=True)
+            page.wait_for_timeout(1500)
+            try:
+                body = page.inner_text("body", timeout=2000)
+                if "You need to choose a visibility setting" not in body:
+                    _log(f"selected visibility via text: {label}")
+                    return True
+            except Exception:
+                pass
+        except Exception as e:
+            _log(f"visibility attempt {attempt} failed for {label}: {e}")
+
+        page.wait_for_timeout(2000)
+
+    _log(f"could not verify visibility selection for {label}")
+    return False
 
 
 def _click_final_button(page) -> bool:
@@ -337,7 +406,6 @@ def _finish_editor(page, privacy: str) -> bool:
     if not _select_visibility(page, privacy):
         return False
 
-    # Wait a moment for the Save/Done button to become enabled after picking a radio
     for _ in range(4):
         if _click_final_button(page):
             break
@@ -346,7 +414,6 @@ def _finish_editor(page, privacy: str) -> bool:
         _log("final button never became clickable")
         return False
 
-    # Give YouTube a moment to accept the click / show confirmation
     page.wait_for_timeout(2500)
     _click_confirmation_if_present(page)
     page.wait_for_timeout(2000)
@@ -354,6 +421,9 @@ def _finish_editor(page, privacy: str) -> bool:
 
 
 def finish_drafts(title_substring: str, privacy: str = "unlisted", max_minutes: int = MAX_TOTAL_MINUTES) -> None:
+    privacy = (privacy or "unlisted").strip().lower()
+    if privacy not in ("public", "unlisted", "private"):
+        privacy = "unlisted"
     deadline = time.time() + max_minutes * 60
     ctx = None
 
@@ -413,7 +483,7 @@ def finish_drafts(title_substring: str, privacy: str = "unlisted", max_minutes: 
                     page.wait_for_timeout(RETRY_INTERVAL * 1000)
                     continue
 
-                _log("editor opened; selecting visibility and saving…")
+                _log(f"editor opened; setting visibility={privacy} and saving…")
                 if not _finish_editor(page, privacy):
                     _log("could not finish editor; retrying later")
                     page.wait_for_timeout(RETRY_INTERVAL * 1000)
