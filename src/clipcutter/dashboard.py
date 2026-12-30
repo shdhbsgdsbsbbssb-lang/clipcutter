@@ -643,28 +643,21 @@ def _load_full_words(cfg: dict, out_dir: Path, clip: dict, prefer_lang: str | No
     return words
 
 
-def _has_audio_stream(video: Path) -> bool:
+def _probe_streams(video: Path) -> dict:
+    """Return {'has_video','has_audio','width','height','duration'} for a media file."""
+    result = {
+        "has_video": False,
+        "has_audio": False,
+        "width": 0,
+        "height": 0,
+        "duration": 0.0,
+    }
     try:
         out = subprocess.check_output(
             [
-                "ffprobe", "-v", "error", "-select_streams", "a:0",
-                "-show_entries", "stream=codec_type", "-of", "csv=p=0",
-                str(video),
-            ],
-            text=True,
-        ).strip()
-        return bool(out)
-    except Exception:
-        return False
-
-
-def _probe_video_info(video: Path) -> tuple[int, int, float]:
-    """Return (width, height, duration). Falls back to stream duration if format missing."""
-    try:
-        out = subprocess.check_output(
-            [
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height,duration:format=duration",
+                "ffprobe", "-v", "error",
+                "-show_entries",
+                "stream=codec_type,width,height,duration:format=duration",
                 "-of", "json", str(video),
             ],
             text=True,
@@ -672,15 +665,41 @@ def _probe_video_info(video: Path) -> tuple[int, int, float]:
             errors="replace",
         )
         data = json.loads(out)
-        streams = data.get("streams") or []
-        w = int(streams[0].get("width", 1080)) if streams else 1080
-        h = int(streams[0].get("height", 1920)) if streams else 1920
-        dur = _safe_float((data.get("format") or {}).get("duration"), 0.0)
-        if dur <= 0 and streams:
-            dur = _safe_float(streams[0].get("duration"), 0.0)
-        return w, h, dur
     except Exception:
-        return 1080, 1920, 0.0
+        return result
+
+    streams = data.get("streams") or []
+    for s in streams:
+        ctype = s.get("codec_type")
+        if ctype == "video" and not result["has_video"]:
+            result["has_video"] = True
+            result["width"] = int(s.get("width") or 0)
+            result["height"] = int(s.get("height") or 0)
+            if not result["duration"]:
+                result["duration"] = _safe_float(s.get("duration"), 0.0)
+        elif ctype == "audio":
+            result["has_audio"] = True
+
+    fmt_dur = _safe_float((data.get("format") or {}).get("duration"), 0.0)
+    if fmt_dur > 0:
+        result["duration"] = fmt_dur
+    return result
+
+
+def _has_audio_stream(video: Path) -> bool:
+    return _probe_streams(video)["has_audio"]
+
+
+def _has_video_stream(video: Path) -> bool:
+    return _probe_streams(video)["has_video"]
+
+
+def _probe_video_info(video: Path) -> tuple[int, int, float]:
+    """Return (width, height, duration). Falls back to stream duration if format missing."""
+    info = _probe_streams(video)
+    w = info["width"] or 1080
+    h = info["height"] or 1920
+    return w, h, info["duration"]
 
 
 def _resolve_candidate_path(val: str, out_dir: Path, repo_root: Path) -> Path | None:
@@ -698,7 +717,12 @@ def _resolve_candidate_path(val: str, out_dir: Path, repo_root: Path) -> Path | 
 
 
 def _find_source_video(cfg: dict, out_dir: Path, meta: dict, min_duration: float = 0.0) -> Path:
-    """Locate the original full source video. Probes candidates and picks the longest."""
+    """Locate the original full source video.
+
+    Requires a video stream in the chosen file (audio-only files make ffmpeg
+    fail with 'Stream specifier :v matches no streams'). If yt-dlp split video
+    and audio into separate fragments, they are merged automatically.
+    """
     out_root = Path(cfg.get("output_dir", "output")).resolve()
     repo_root = out_root.parent
     candidates: list[Path] = []
@@ -732,13 +756,15 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict, min_duration: float
         if "clip_" not in p.name.lower():
             _add(p)
 
-    # 4) Matching files in .work/downloads (all of them, merged + .video.mp4)
+    # 4) Matching files in .work/downloads (merged, .video.mp4, split yt-dlp fragments)
     dl = _find_downloads_dir(cfg, out_dir)
     if dl:
         target_slug = _norm_slug(out_dir.name)
         tail = target_slug.split("youtube_", 1)[-1] if "youtube_" in target_slug else target_slug
         for p in dl.iterdir():
-            if not p.is_file() or p.suffix.lower() not in (".mp4", ".mkv", ".mov", ".webm", ".m4v"):
+            if not p.is_file():
+                continue
+            if p.suffix.lower() not in (".mp4", ".mkv", ".mov", ".webm", ".m4v", ".m4a", ".mp3", ".opus"):
                 continue
             stem_slug = _norm_slug(p.stem)
             if (tail and tail in stem_slug) or (target_slug and target_slug in stem_slug):
@@ -750,33 +776,80 @@ def _find_source_video(cfg: dict, out_dir: Path, meta: dict, min_duration: float
             f"Place source.mp4 in that folder or add a 'source_path'/'video' key in meta.json."
         )
 
-    # Probe all candidates and pick the best: prefer ones long enough for the clip
-    # and with audio; among those, pick the longest.
     scored = []
     for c in candidates:
-        w, h, dur = _probe_video_info(c)
-        has_audio = _has_audio_stream(c)
-        scored.append((c, dur, has_audio))
+        info = _probe_streams(c)
+        scored.append((c, info))
         print(
-            f"[dashboard] source candidate: {c.name} dur={dur:.2f}s audio={has_audio}",
+            f"[dashboard] source candidate: {c.name} "
+            f"video={info['has_video']} audio={info['has_audio']} "
+            f"dur={info['duration']:.2f}s {info['width']}x{info['height']}",
             flush=True,
         )
 
-    long_enough = [x for x in scored if x[1] >= min_duration - 0.5 and x[1] > 0]
-    pool = long_enough or scored
+    video_pool = [x for x in scored if x[1]["has_video"] and x[1]["duration"] > 0]
+    if not video_pool:
+        raise FileNotFoundError(
+            f"No file with a video stream found for {out_dir}. "
+            f"Looked in: " + ", ".join(x[0].name for x in scored) +
+            ". Twitch/YouTube downloads sometimes split into video-only + audio-only "
+            "fragments or save audio-only; re-run the clipper for this video so yt-dlp "
+            "produces a merged video+audio file."
+        )
 
-    # Prefer audio-bearing full file; then longest duration
-    pool.sort(key=lambda x: (1 if x[2] else 0, x[1]), reverse=True)
-    chosen = pool[0][0]
+    long_enough = [x for x in video_pool if x[1]["duration"] >= min_duration - 0.5]
+    pool = long_enough or video_pool
 
-    if min_duration > 0 and pool[0][1] < min_duration - 0.5:
+    pool.sort(key=lambda x: (1 if x[1]["has_audio"] else 0, x[1]["duration"]), reverse=True)
+    chosen_path, chosen_info = pool[0]
+
+    if not chosen_info["has_audio"]:
+        audio_candidates = [
+            x[0] for x in scored
+            if x[1]["has_audio"] and not x[1]["has_video"]
+            and x[1]["duration"] >= chosen_info["duration"] * 0.9
+        ]
+        if audio_candidates:
+            audio_src = audio_candidates[0]
+            print(
+                f"[dashboard] merging video-only {chosen_path.name} + audio {audio_src.name}",
+                flush=True,
+            )
+            merged = out_dir / f"_merged_{chosen_path.stem}.mp4"
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-v", "error", "-y",
+                        "-i", str(chosen_path),
+                        "-i", str(audio_src),
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                        "-shortest",
+                        str(merged),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if merged.exists() and merged.stat().st_size > 1000:
+                    print(f"[dashboard] merged source ready: {merged.name}", flush=True)
+                    return merged.resolve()
+            except Exception as e:
+                print(f"[dashboard] merge failed, using video-only: {e}", file=sys.stderr, flush=True)
+                try:
+                    merged.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    if min_duration > 0 and chosen_info["duration"] < min_duration - 0.5:
         print(
-            f"[dashboard] WARNING: longest source {chosen.name} is only {pool[0][1]:.2f}s "
-            f"but clip needs up to {min_duration:.2f}s",
+            f"[dashboard] WARNING: longest source {chosen_path.name} is only "
+            f"{chosen_info['duration']:.2f}s but clip needs up to {min_duration:.2f}s",
             file=sys.stderr,
             flush=True,
         )
-    return chosen
+    return chosen_path
 
 
 def _update_clip_files(out_dir: Path, file: str, new_start: float, new_end: float,
@@ -1130,6 +1203,14 @@ def trim_clip(
     source_video = _find_source_video(cfg, out_dir_p, meta, min_duration=new_end)
     probed_w, probed_h, probed_dur = _probe_video_info(source_video)
 
+    stream_info = _probe_streams(source_video)
+    if not stream_info["has_video"]:
+        raise RuntimeError(
+            f"Source video '{source_video.name}' has no video stream — it's audio-only. "
+            f"Check .work/downloads for a merged video+audio file, or re-run the clipper "
+            f"so yt-dlp produces one."
+        )
+
     if probed_dur > 0 and probed_dur < new_end - 0.5:
         raise RuntimeError(
             f"Source video '{source_video.name}' is only {probed_dur:.2f}s long, "
@@ -1224,7 +1305,6 @@ def trim_clip(
         **(cfg.get("video") or {}),
     }
 
-    # Render to a temp file first so a failed/empty render never destroys the good clip
     tmp_out = out_dir_p / f".tmp_{Path(file).stem}.mp4"
     try:
         render_mod.render(
@@ -1242,7 +1322,6 @@ def trim_clip(
             pass
         raise
 
-    # Verify temp output is non-empty and has duration >= 0.5s before replacing original
     _, _, tmp_dur = _probe_video_info(tmp_out)
     if tmp_out.stat().st_size < 1000 or tmp_dur < 0.5:
         try:
@@ -1385,7 +1464,6 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
 
     scan_clips, discovered_videos = _scan_output_clips(cfg)
 
-    # Merge discovered output videos with DB videos by resolved out_dir
     videos = list(db_videos)
     seen_out_dirs = set()
     for v in videos:
@@ -1446,7 +1524,6 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
 
     clips.sort(key=lambda c: -(c.get("virality") or 0))
 
-    # Merge provided creators with any creator names discovered in videos/clips
     creators_list = [dict(c) for c in (creators or []) if isinstance(c, dict) and c.get("name")]
     existing_creator_names = {c["name"] for c in creators_list}
 
@@ -1863,7 +1940,6 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
                         pass
 
                 _BATCH_STATE["done"] = idx
-                # Small cooldown between clips so Chrome/Playwright fully release the profile
                 if idx < len(clips):
                     time.sleep(3.0)
 
