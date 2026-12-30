@@ -1082,16 +1082,29 @@ def trim_clip(
     width = int(meta.get("width") or meta.get("video_width") or probed_w)
     height = int(meta.get("height") or meta.get("video_height") or probed_h)
 
-    dur = _safe_float(meta.get("duration") or meta.get("video_duration") or meta.get("source_duration"), 0.0)
+    # Trust ffprobe on the actual source video first.
+    # "duration" inside clip_XX.json can be the clip's own duration, not the source video's.
+    dur = probed_dur
     if dur <= 0:
-        dur = probed_dur
+        dur = _safe_float(
+            meta.get("source_duration")
+            or meta.get("video_duration")
+            or meta.get("total_duration"),
+            0.0,
+        )
 
     new_start = max(0.0, _safe_float(new_start, _safe_float(clip.get("start"), 0.0)))
     new_end = _safe_float(new_end, _safe_float(clip.get("end"), new_start + 1.0))
-    if dur > 0:
+
+    # Only clamp new_end if dur is a valid source video length (must be > new_start).
+    if dur > 0 and dur > new_start:
         new_end = min(dur, new_end)
+
     if new_end - new_start < 0.5:
-        raise ValueError("Clip duration must be at least 0.5 seconds")
+        raise ValueError(
+            f"Clip duration must be at least 0.5 seconds "
+            f"(got start={new_start:.2f}, end={new_end:.2f}, source_dur={dur:.2f})"
+        )
 
     detail = _load_clip_detail(out_dir_p, file)
     fallback_text = str(detail.get("transcript") or clip.get("transcript") or "")
@@ -1099,7 +1112,7 @@ def trim_clip(
     prefer_lang = "en" if lang == "en" else (lang if lang not in ("original", "hinglish") else None)
     all_words = _load_full_words(cfg, out_dir_p, clip, prefer_lang=prefer_lang)
     print(f"[dashboard] trim {file}: start={new_start:.2f} end={new_end:.2f} lang={lang} "
-          f"source={source_video.name} existing_words={len(all_words)}", flush=True)
+          f"source={source_video.name} source_dur={dur:.2f} existing_words={len(all_words)}", flush=True)
 
     new_words, eff_lang = _prepare_words_for_language(
         cfg=cfg,
