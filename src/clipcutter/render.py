@@ -1,5 +1,6 @@
-"""Render a 9:16 clip: HOOK (peak moment, zoomed) -> MAIN (setup -> payoff),
-with Gen Z word-pop captions, hook text, header, and a bass "boom" on the hook."""
+"""Render a 9:16 clip: HOOK (peak moment, zoomed) -> MAIN (setup -> payoff), 
+with Gen Z word-pop captions, hook text, header, and a bass "boom" on the 
+hook.""" 
 from __future__ import annotations
 
 import re
@@ -13,15 +14,13 @@ from . import system
 from .writer import caption_emoji
 
 EMOJI_FONT = system.emoji_font()
-EMOJI_RE = re.compile("([\U0001F000-\U0001FAFF☀-➿⬀-⯿←-⇿][️‍\U0001F000-\U0001FAFF☀-➿]*)")
-
+EMOJI_RE = re.compile("([\U0001F000-\U0001FAFF☀-➿⬀-⯿←-⇿][️\U0001F000-\U0001FAFF☀-➿]*)")
 
 # ---------- text drawing (with emoji) ----------
 
 @lru_cache(maxsize=None)
 def _font(path: str, size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(path, size)
-
 
 @lru_cache(maxsize=1)
 def _emoji_face() -> tuple[ImageFont.FreeTypeFont, int] | None:
@@ -31,12 +30,11 @@ def _emoji_face() -> tuple[ImageFont.FreeTypeFont, int] | None:
     for px in (160, 109, 128):
         try:
             f = ImageFont.truetype(EMOJI_FONT, px)
-            f.getbbox("🔥")   # old FreeType builds (Android app) load colour fonts but can't draw them
+            f.getbbox("")  # old FreeType builds (Android app) load colour fonts but can't draw them
             return f, px
         except OSError:
             continue
     return None
-
 
 @lru_cache(maxsize=256)
 def _emoji(seq: str, size: int) -> Image.Image:
@@ -50,15 +48,12 @@ def _emoji(seq: str, size: int) -> Image.Image:
     scale = size / px * 1.05
     return im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))), Image.LANCZOS)
 
-
 HINDI_FONT = system.hindi_font()  # e.g. Kohinoor Devanagari Bold (mac), Nirmala UI (Windows), Noto (Linux)
 DEVA_RE = re.compile("([\u0900-\u097F\u200c\u200d]+(?:[ ]+[\u0900-\u097F\u200c\u200d]+)*)")
-
 
 @lru_cache(maxsize=None)
 def _hindi(size: int) -> ImageFont.FreeTypeFont | None:
     return ImageFont.truetype(HINDI_FONT[0], size, index=HINDI_FONT[1]) if HINDI_FONT else None
-
 
 def _runs(text: str):
     """Split into (kind, text): emoji / hindi (Devanagari) / plain."""
@@ -72,17 +67,14 @@ def _runs(text: str):
             if sub:
                 yield ("hindi" if DEVA_RE.fullmatch(sub) else "text"), sub
 
-
 def _font_for(kind: str, font):
     return (_hindi(font.size) or font) if kind == "hindi" else font
-
 
 def measure(text: str, font: ImageFont.FreeTypeFont) -> int:
     w = 0
     for kind, part in _runs(text):
         w += _emoji(part, font.size).width + 6 if kind == "emoji" else int(_font_for(kind, font).getlength(part))
     return w
-
 
 def draw_text(img: Image.Image, x: int, baseline: int, text: str, font, fill, stroke: int = 0) -> int:
     d = ImageDraw.Draw(img)
@@ -98,7 +90,6 @@ def draw_text(img: Image.Image, x: int, baseline: int, text: str, font, fill, st
                    stroke_width=stroke, stroke_fill="black")
             cx += int(f.getlength(part))
     return cx - x
-
 
 def _wrap(text: str, font, max_w: int) -> list[str]:
     tokens: list[str] = []
@@ -119,9 +110,7 @@ def _wrap(text: str, font, max_w: int) -> list[str]:
         lines.append(cur)
     return lines
 
-
-SAFE_W = 820   # Reels/Shorts/TikTok: text stays within x≈130-950, y≈270-1250 (outside the apps' own UI)
-
+SAFE_W = 820  # Reels/Shorts/TikTok: text stays within x≈130-950, y≈270-1250 (outside the apps' own UI)
 
 def draw_box_text(img, text: str, font, center_y: int, W: int, max_w: int = SAFE_W):
     """TikTok-style white rounded boxes with black text."""
@@ -135,7 +124,6 @@ def draw_box_text(img, text: str, font, center_y: int, W: int, max_w: int = SAFE
         y = top + i * lh
         d.rounded_rectangle((x - 26, y - 4, x + w + 26, y + lh + 2), radius=22, fill=(255, 255, 255, 245))
         draw_text(img, x, y + int(lh * 0.78), line, font, fill=(0, 0, 0, 255))
-
 
 def draw_caption(img, words: list[str], active: int, cfg: dict, W: int):
     size = cfg["size"]
@@ -164,7 +152,6 @@ def draw_caption(img, words: list[str], active: int, cfg: dict, W: int):
             draw_text(img, x, y0 + li * lh, words[i], fonts[i], fill=color, stroke=10)
             x += widths[i] + space
 
-
 # ---------- overlay timeline ----------
 
 def caption_chunks(words: list[dict], per_chunk: int, style: str, censor_words: bool = False) -> list[list[dict]]:
@@ -191,7 +178,6 @@ def caption_chunks(words: list[dict], per_chunk: int, style: str, censor_words: 
         chunks.append(cur)
     return chunks
 
-
 def build_overlay(clip: dict, cfg: dict, out_dir: Path) -> Path:
     """Render overlay states to PNGs and write an ffconcat list with durations."""
     W, H = cfg["video"]["width"], cfg["video"]["height"]
@@ -200,16 +186,17 @@ def build_overlay(clip: dict, cfg: dict, out_dir: Path) -> Path:
     hook_font = _font(system.bold_font(cfg["captions"].get("font")), 84)
     head_font = _font(system.bold_font(cfg["captions"].get("font")), 52)
     hook_y = {"blur": 470, "split": 470, "split_top": 672}.get(cfg["layout"], 620)
-    head_y = {"blur": 330, "split": 330, "split_top": 740}.get(cfg["layout"], 330)   # below the top ~270 px the apps cover
-
+    head_y = {"blur": 330, "split": 330, "split_top": 740}.get(cfg["layout"], 330)  # below the top ~270 px the apps cover
     # caption events in output time
     events = []  # (t0, t1, words_text, active_idx)
     if cfg["captions"]["enabled"]:
         words = clip["words"]
-        if cfg["captions"].get("lang", "auto") != "original":   # Hindi -> Hinglish (Roman) captions by default
+        if cfg["captions"].get("lang", "auto") != "original":
+            # Hindi -> Hinglish (Roman) captions by default
             from .translit import hinglish
             words = [{**w, "w": hinglish(w["w"])} for w in words]
-        chunks = caption_chunks(words, cfg["captions"]["words_per_chunk"], cfg["style"], cfg["captions"].get("censor", False))
+        chunks = caption_chunks(words, cfg["captions"]["words_per_chunk"], cfg["style"],
+                                cfg["captions"].get("censor", False))
         for ci, ch in enumerate(chunks):
             chunk_end = chunks[ci + 1][0]["s"] if ci + 1 < len(chunks) else ch[-1]["e"] + 0.4
             chunk_end = min(chunk_end, ch[-1]["e"] + 0.8)
@@ -218,11 +205,10 @@ def build_overlay(clip: dict, cfg: dict, out_dir: Path) -> Path:
                 t1 = ch[wi + 1]["s"] if wi + 1 < len(ch) else chunk_end
                 events.append((hook_d + t0 - clip["start"], hook_d + t1 - clip["start"],
                                tuple(x["t"] for x in ch), wi))
-
     hook_until = hook_d if hook_d > 0 else 2.2
-    cta_from = max(hook_until, total - 3.0) if cfg.get("cta") else total + 1   # campaign end card: last 3 s
+    cta_from = max(hook_until, total - 3.0) if cfg.get("cta") else total + 1  # campaign end card: last 3 s
     logo = None
-    if cfg.get("logo"):   # campaign logo overlay, required on every frame by some briefs
+    if cfg.get("logo"):  # campaign logo overlay, required on every frame by some briefs
         logo = Image.open(cfg["logo"]).convert("RGBA")
         lw = int(W * 0.45)
         logo = logo.resize((lw, int(logo.height * lw / logo.width)), Image.LANCZOS)
@@ -230,7 +216,6 @@ def build_overlay(clip: dict, cfg: dict, out_dir: Path) -> Path:
     for e in events:
         cuts.update((max(0.0, e[0]), min(total, e[1])))
     cuts = sorted(c for c in cuts if 0 <= c <= total)
-
     frames_dir = out_dir / "overlay"
     frames_dir.mkdir(parents=True, exist_ok=True)
     cache: dict = {}
@@ -247,7 +232,7 @@ def build_overlay(clip: dict, cfg: dict, out_dir: Path) -> Path:
         key = (show_hook, show_head, show_cta, cap[2] if cap else None, cap[3] if cap else None)
         if key not in cache:
             img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            if show_hook and cfg["hook"].get("text", True):   # the editor can turn the hook text off
+            if show_hook and cfg["hook"].get("text", True):  # the editor can turn the hook text off
                 draw_box_text(img, clip["hook"], hook_font, hook_y, W)
             if show_head:
                 draw_box_text(img, clip["hook"], head_font, head_y, W, SAFE_W)
@@ -255,13 +240,15 @@ def build_overlay(clip: dict, cfg: dict, out_dir: Path) -> Path:
                 draw_box_text(img, cfg["cta"], head_font, head_y, W, SAFE_W)
             if cap and not show_hook:
                 draw_caption(img, list(cap[2]), cap[3], cfg["captions"], W)
-            if logo is not None:   # centred below the (2-line) hook box, above the captions
+            if logo is not None:  # centred below the (2-line) hook box, above the captions
                 img.alpha_composite(logo, ((W - logo.width) // 2, hook_y + 250))
             if cfg.get("watermark"):  # free plan
                 wm_font = _font(system.bold_font(cfg["captions"].get("font")), 34)
                 wm = cfg["watermark"]
-                ImageDraw.Draw(img).text(((W - measure(wm, wm_font)) // 2, 1340), wm, font=wm_font,  # visible above Reels UI
-                                         fill=(255, 255, 255, 150), stroke_width=3, stroke_fill=(0, 0, 0, 120))
+                ImageDraw.Draw(img).text(((W - measure(wm, wm_font)) // 2, 1340), wm,
+                                         font=wm_font,  # visible above Reels UI
+                                         fill=(255, 255, 255, 150),
+                                         stroke_width=3, stroke_fill=(0, 0, 0, 120))
             path = frames_dir / f"s{len(cache):04d}.png"
             img.save(path, compress_level=1)
             cache[key] = path
@@ -271,7 +258,6 @@ def build_overlay(clip: dict, cfg: dict, out_dir: Path) -> Path:
     lst = frames_dir / "list.ffconcat"
     lst.write_text("\n".join(lines) + "\n")
     return lst
-
 
 # ---------- ffmpeg ----------
 
@@ -283,11 +269,11 @@ def _layout_filter(cfg: dict, src: dict) -> str:
         return f"[cv]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}[lv]"
     if layout in ("split", "split_top") and cfg.get("facecam"):
         x, y, w, h = cfg["facecam"]
-        cam_h = int(H * cfg.get("cam_frac", 0.35)) // 2 * 2   # campaigns where the streamer must be the focus use 0.5
-        order = "[cam][game]" if layout == "split_top" else "[game][cam]"   # default: gameplay on top, face below
+        cam_h = int(H * cfg.get("cam_frac", 0.35)) // 2 * 2  # campaigns where the streamer must be the focus use 0.5
+        order = "[cam][game]" if layout == "split_top" else "[game][cam]"  # default: gameplay on top, face below
         return (
             f"[cv]split=2[c1][c2];"
-            f"[c1]crop=iw*{w}:ih*{h}:iw*{x}:ih*{y},deblock=filter=strong:block=8,"   # webcams are tiny: hide blocks before the ~4x upscale
+            f"[c1]crop=iw*{w}:ih*{h}:iw*{x}:ih*{y},deblock=filter=strong:block=8,"  # webcams are tiny: hide blocks before the ~4x upscale
             f"scale={W}:{cam_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{cam_h},"
             f"hqdn3d=3:3:4:4,gblur=sigma=1.4,unsharp=5:5:0.6[cam];"
             f"[c2]scale=-2:{H - cam_h},crop={W}:{H - cam_h}[game];{order}vstack[lv]"
@@ -300,8 +286,22 @@ def _layout_filter(cfg: dict, src: dict) -> str:
         f"[b2]scale={fg_w}:-2,crop={W}:ih[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2[lv]"
     )
 
+def render(clip: dict, src_info: dict, video: Path, cfg: dict, out_path: Path, work: Path,
+           start_override: float | None = None,
+           end_override: float | None = None,
+           hook_dur_override: float | None = None) -> None:
+    """Render a clip, with optional manual overrides for start/end/hook duration."""
+    clip = dict(clip)
+    if start_override is not None:
+        clip["start"] = start_override
+    if end_override is not None:
+        clip["end"] = end_override
+    if hook_dur_override is not None:
+        clip["hook_dur"] = hook_dur_override
 
-def render(clip: dict, src_info: dict, video: Path, cfg: dict, out_path: Path, work: Path) -> None:
+    if clip["end"] <= clip["start"]:
+        raise ValueError("end_override must be greater than start_override")
+
     vc = cfg["video"]
     fps = vc["fps"]
     hook = clip["hook_dur"] > 0
@@ -312,7 +312,6 @@ def render(clip: dict, src_info: dict, video: Path, cfg: dict, out_path: Path, w
     rel = lambda t: f"{t - seek:.3f}"  # noqa: E731
     SW, SH = src_info["width"] // 2 * 2, src_info["height"] // 2 * 2
     z = cfg["hook"]["zoom"]
-
     if cfg["layout"] in ("auto", "split", "split_top"):
         cam = cfg.get("facecam")
         if not cam:
@@ -320,20 +319,16 @@ def render(clip: dict, src_info: dict, video: Path, cfg: dict, out_path: Path, w
             cam = detect(video, clip["start"], clip["end"])
         if cfg["layout"] == "auto":
             cfg = {**cfg, "layout": "split" if cam else "blur", "facecam": cam}
-        else:   # facecam asked for but none found: fall back to the blur layout
+        else:
             cfg = {**cfg, "layout": cfg["layout"] if cam else "blur", "facecam": cam}
     clip["layout"] = cfg["layout"]
-    clip["facecam"] = cfg.get("facecam")   # remembered so the editor can show / move it
+    clip["facecam"] = cfg.get("facecam")
     overlay = build_overlay(clip, cfg, work)
     if cfg["layout"] in ("split", "split_top"):
-        z = 1   # zooming the hook would move the webcam out of its crop box
-
-
+        z = 1
     boom = hook and cfg["hook"].get("boom")
     parts, concat_in = [], ""
     if hook:
-        # The hook plays first but sits later in the video, so it reads its own copy of the input:
-        # with one shared input ffmpeg buffers every decoded frame in between (GBs at 1080p60; phones run out).
         hs, he = clip["hook_start"], clip["hook_start"] + clip["hook_dur"]
         hseek = max(0.0, hs - 1.0)
         hi = 3 if boom else 2
@@ -354,8 +349,6 @@ def render(clip: dict, src_info: dict, video: Path, cfg: dict, out_path: Path, w
     parts.append(f"{concat_in}concat=n={n}:v=1:a=1[cv][ca]")
     parts.append(_layout_filter(cfg, src_info))
     parts.append("[1:v]format=rgba[ov];[lv][ov]overlay=0:0:format=auto:eof_action=pass,format=yuv420p[outv]")
-
-    # decode on the Mac's hardware video engine (frees the CPU for filters)
     inputs = [*system.hwaccel_args(), "-ss", f"{seek:.3f}", "-t", f"{span:.3f}", "-i", str(video),
               "-f", "concat", "-safe", "0", "-i", str(overlay)]
     if boom:
@@ -369,13 +362,11 @@ def render(clip: dict, src_info: dict, video: Path, cfg: dict, out_path: Path, w
     else:
         audio_src = "[ca]"
     parts.append(f"{audio_src}loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[outa]")
-    if hook:   # input index 2 (no boom) or 3 (after the boom), matching `hi` above
+    if hook:
         inputs += [*system.hwaccel_args(), "-ss", f"{hseek:.3f}", "-t", f"{he - hseek + 1:.3f}", "-i", str(video)]
-
-    cmd = ["ffmpeg", "-v", "error", "-y", *inputs,
-           "-filter_complex", ";".join(parts),
-           "-map", "[outv]", "-map", "[outa]",
-           *system.encoder_args(vc["bitrate"]),
-           "-r", str(fps), "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-           str(out_path)]
-    subprocess.run(cmd, check=True)
+    cmd = ["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex", ";".join(parts),
+           "-map", "[outv]", "-map", "[outa]", *system.encoder_args(vc["bitrate"]),
+           "-r", str(fps), "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out_path)]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed (exit {res.returncode}):\n{(res.stderr or res.stdout or '')[-2000:]}")
