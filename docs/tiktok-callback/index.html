@@ -1,7 +1,4 @@
 <script>
-const params = new URLSearchParams(location.search);
-const code = params.get("code");
-const state = params.get("state");
-// Forward to your local app, using whatever port you chose
-location.href = `http://localhost:3455/callback/?code=${code}&state=${state}`;
+  const params = new URLSearchParams(location.search);
+  document.body.innerText = params.get("code");
 </script>
