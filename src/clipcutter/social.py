@@ -136,7 +136,78 @@ def publish_tiktok(video: Path, wait: float = 300, poll: float = 5) -> dict:
         time.sleep(poll)
     raise RuntimeError("TikTok is still processing; check your TikTok inbox before retrying.")
 
+def publish_tiktok_direct(
+    video: Path,
+    title: str,
+    privacy_level: str = "SELF_ONLY",
+    wait: float = 300,
+    poll: float = 5,
+) -> dict:
+    """Directly publish a video to the TikTok profile (requires video.publish scope)."""
+    with _TOKEN_LOCK:
+        refresh = _creds("tiktok", "client_key", "client_secret", "refresh_token")["refresh_token"]
+        token = _tiktok_token({"grant_type": "refresh_token", "refresh_token": refresh})
 
+    size = video.stat().st_size
+    if size <= 0:
+        raise RuntimeError(f"TikTok upload failed: video file is empty ({video})")
+
+    chunk = size if size <= 64_000_000 else 10_000_000
+    count = max(1, math.ceil(size / chunk))
+    data = _tiktok_api(
+        "/post/publish/video/init/",
+        token,
+        {
+            "post_info": {
+                "title": title[:2200],
+                "privacy_level": privacy_level,
+                "brand_content_toggle": False,
+                "brand_organic_toggle": False,
+            },
+            "source_info": {
+                "source": "FILE_UPLOAD",
+                "video_size": size,
+                "chunk_size": chunk,
+                "total_chunk_count": count,
+            },
+        },
+    )
+    upload_url = data.get("upload_url")
+    publish_id = data.get("publish_id")
+    if not upload_url or not publish_id:
+        raise RuntimeError(f"TikTok direct init missing upload_url or publish_id: {data}")
+
+    with video.open("rb") as f:
+        for i in range(count):
+            start = i * chunk
+            part = f.read(chunk) if i < count - 1 else f.read()
+            if not part:
+                break
+            _request(
+                upload_url,
+                "PUT",
+                part,
+                {
+                    "Content-Type": "video/mp4",
+                    "Content-Length": str(len(part)),
+                    "Content-Range": f"bytes {start}-{start + len(part) - 1}/{size}",
+                },
+            )
+
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        try:
+            st = _tiktok_api("/post/publish/status/fetch/", token, {"publish_id": publish_id})
+        except urllib.error.URLError:
+            time.sleep(poll)
+            continue
+        if st.get("status") == "PUBLISH_COMPLETE":
+            return {"platform": "tiktok", "id": publish_id, "status": "published"}
+        if st.get("status") == "FAILED":
+            raise RuntimeError(f"TikTok rejected the video: {st.get('fail_reason')}")
+        time.sleep(poll)
+    raise RuntimeError("TikTok is still processing; check your profile before retrying.")
+  
 def publish_instagram(video: Path, caption: str, wait: float = 300, poll: float = 5) -> dict:
     """Publish a Reel (public) to an Instagram professional account."""
     c = _creds("instagram", "user_id", "access_token")
