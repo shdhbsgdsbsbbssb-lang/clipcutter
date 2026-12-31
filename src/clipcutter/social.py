@@ -334,4 +334,3 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
             build(cfg, con, creators)
         except Exception:
             pass
-```[cite: 4]
