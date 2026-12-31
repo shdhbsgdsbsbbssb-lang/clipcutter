@@ -177,7 +177,7 @@ def tiktok_login(redirect_uri: str) -> None:
     state = secrets.token_urlsafe(16)
     print("Open this, approve, then paste the full address you land on:\n")
     print("https://www.tiktok.com/v2/auth/authorize/?" + urllib.parse.urlencode({
-        "client_key": c["client_key"], "scope": "user.info.basic,video.upload",
+        "client_key": c["client_key"], "scope": "user.info.basic,video.upload,video.publish",
         "response_type": "code", "redirect_uri": redirect_uri, "state": state}))
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(input("\n> ").strip()).query)
     if q.get("state") != [state] or not q.get("code"):
