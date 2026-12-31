@@ -1,4 +1,4 @@
-"""A local HTML dashboard: creators, their videos, and every clip ready to post.
+﻿"""A local HTML dashboard: creators, their videos, and every clip ready to post.
 
 Includes manual trim (+/- buttons), subtitle language selection, YouTube .json3
 caption recovery, single + batch publishing (YouTube + optional creator-publish),
