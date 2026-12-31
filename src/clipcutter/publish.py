@@ -9,6 +9,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import social
+
 _YT_LOCK = threading.Lock()
 
 YOUTUBE_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
@@ -159,6 +161,14 @@ def publish_clip(
             video_path, title, description, tags, privacy,
             wait_finisher=wait_finisher,
         )
-    if platform in ("tiktok", "instagram", "x", "threads", "linkedin", "facebook"):
+    if platform == "tiktok":
+        return social.publish_tiktok(Path(video_path))
+    if platform == "instagram":
+        if (privacy or "").strip().lower() != "public":
+            raise ValueError("Instagram Reels always post publicly. Set Privacy to Public to publish there.")
+        extra = " ".join(t for t in tags or [] if t and t not in description)
+        caption = f"{description or title} {extra}".strip()
+        return social.publish_instagram(Path(video_path), caption)
+    if platform in ("x", "threads", "linkedin", "facebook"):
         return publish_creator_publish(platform, video_path, title, description, tags)
     raise ValueError(f"Unsupported publish platform: {platform}")
