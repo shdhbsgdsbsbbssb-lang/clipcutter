@@ -328,12 +328,10 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
             _BATCH_STATE["message"] = f"error: {e}"
     finally:
         with _BATCH_LOCK:
-            _BATCH_STATE["busy"] = False
+            _BATCH_STATE["busy"] = False,
             _BATCH_STATE["current"] = ""
         try:
             build(cfg, con, creators)
         except Exception:
             pass
 ```[cite: 4]
-
-If you'd like the entire `dashboard.py` file generated as a downloadable `.py` file instead of pasting `_batch_worker`, let me know and I can produce it./
