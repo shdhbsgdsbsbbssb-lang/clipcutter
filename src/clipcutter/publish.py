@@ -162,19 +162,19 @@ def publish_clip(
             wait_finisher=wait_finisher,
         )
     if platform == "tiktok":
-    extra = " ".join(t for t in tags or [] if t and t not in (description or ""))
-    caption = f"{description or title} {extra}".strip()
-    privacy_map = {
-        "public": "PUBLIC_TO_EVERYONE",
-        "unlisted": "MUTUAL_FOLLOW_FRIENDS",
-        "private": "SELF_ONLY",
-    }
-    tiktok_privacy = privacy_map.get((privacy or "private").strip().lower(), "SELF_ONLY")
-    return social.publish_tiktok_direct(
-        Path(video_path),
-        title=caption,
-        privacy_level=tiktok_privacy,
-    )
+        extra = " ".join(t for t in tags or [] if t and t not in (description or ""))
+        caption = f"{description or title} {extra}".strip()
+        privacy_map = {
+            "public": "PUBLIC_TO_EVERYONE",
+            "unlisted": "MUTUAL_FOLLOW_FRIENDS",
+            "private": "SELF_ONLY",
+        }
+        tiktok_privacy = privacy_map.get((privacy or "private").strip().lower(), "SELF_ONLY")
+        return social.publish_tiktok_direct(
+            Path(video_path),
+            title=caption,
+            privacy_level=tiktok_privacy,
+        ) 
     if platform == "instagram":
         if (privacy or "").strip().lower() != "public":
             raise ValueError("Instagram Reels always post publicly. Set Privacy to Public to publish there.")
