@@ -4,7 +4,7 @@ Includes manual trim (+/- buttons), subtitle language selection, YouTube .json3
 caption recovery, single + batch publishing (YouTube + optional creator-publish),
 and automatic cleanup (posted clips + 14-day stale clips).
 """
-from __future__ import annotations t
+from __future__ import annotations
 
 import argparse
 import copy
