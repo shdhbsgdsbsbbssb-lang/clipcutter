@@ -258,8 +258,10 @@ async function submitPublish(){
       });
       const data = await res.json();
       if (!data.ok) throw new Error(JSON.stringify(data.errors || data.error || 'publish failed'));
-      status.textContent = 'Published ✓' + (data.deleted ? ' (local file deleted)' : '');
-      setTimeout(() => { closePublish(); location.reload(); }, 1200);
+      const draft = (data.results || []).some(r => r.status === 'draft');
+      status.textContent = 'Done ✓' + (draft ? ' TikTok: finish the post from your TikTok inbox.' : '') +
+        (data.deleted ? ' (local file deleted)' : '');
+      setTimeout(() => { closePublish(); location.reload(); }, draft ? 5000 : 1200);
     }
   } catch (e) {
     status.textContent = 'Error: ' + e.message;
@@ -1942,12 +1944,13 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
                     tags = []
 
                 posted_platforms = []
+                drafts = []
                 errors = []
                 _BATCH_STATE["current"] = f"{file} — uploading…"
 
                 for plat in platforms:
                     try:
-                        publish_mod.publish_clip(
+                        res = publish_mod.publish_clip(
                             plat,
                             mp4,
                             title=str(title)[:100],
@@ -1956,14 +1959,14 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
                             privacy=privacy,
                             wait_finisher=True,
                         )
-                        posted_platforms.append(plat)
+                        (drafts if res.get("status") == "draft" else posted_platforms).append(plat)
                     except Exception as e:
                         err_msg = str(e)
                         print(f"[batch] {file} [{plat}] error: {err_msg}", file=sys.stderr, flush=True)
                         errors.append({"file": file, "platform": plat, "error": err_msg})
                         _BATCH_STATE["errors"].append({"file": file, "platform": plat, "error": err_msg})
 
-                if posted_platforms and not errors:
+                if (posted_platforms or drafts) and not errors:
                     _BATCH_STATE["succeeded"] += 1
                 else:
                     _BATCH_STATE["failed"] += 1
@@ -1974,7 +1977,7 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
                     except Exception:
                         pass
 
-                if delete_after and not errors and posted_platforms:
+                if delete_after and not errors and not drafts and posted_platforms:
                     try:
                         cleanup_mod.delete_clip_files(out_dir, file)
                     except Exception:
@@ -2177,6 +2180,7 @@ def serve_dashboard(
                     results = []
                     errors = []
                     posted_platforms = []
+                    drafts = []
                     for plat in platforms:
                         try:
                             res = publish_mod.publish_clip(
@@ -2185,7 +2189,7 @@ def serve_dashboard(
                                 wait_finisher=False,
                             )
                             results.append(res)
-                            posted_platforms.append(plat)
+                            (drafts if res.get("status") == "draft" else posted_platforms).append(plat)
                         except Exception as e:
                             errors.append({"platform": plat, "error": str(e)})
 
@@ -2193,7 +2197,7 @@ def serve_dashboard(
                         cleanup_mod.mark_posted(out_dir, file, posted_platforms)
 
                     deleted = False
-                    if delete_after and not errors and posted_platforms:
+                    if delete_after and not errors and not drafts and posted_platforms:
                         cleanup_mod.delete_clip_files(out_dir, file)
                         deleted = True
 
