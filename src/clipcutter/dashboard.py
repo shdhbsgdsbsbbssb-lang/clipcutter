@@ -1897,109 +1897,118 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
             "finished_at": 0,
         })
 
-        try:
-            for idx, item in enumerate(clips, start=1):
-                out_dir = Path(item.get("out_dir", "")).resolve()
-                file = item.get("file", "")
+    try:
+        for idx, item in enumerate(clips, start=1):
+            out_dir = Path(item.get("out_dir", "")).resolve()
+            file = item.get("file", "")
+            with _BATCH_LOCK:
                 _BATCH_STATE["current"] = f"{file} ({idx}/{len(clips)})"
 
-                mp4 = out_dir / file
-                if not mp4.exists():
+            mp4 = out_dir / file
+            if not mp4.exists():
+                with _BATCH_LOCK:
                     _BATCH_STATE["errors"].append({"file": file, "error": "clip file not found"})
                     _BATCH_STATE["failed"] += 1
                     _BATCH_STATE["done"] = idx
-                    continue
+                continue
 
-                detail = _load_clip_detail(out_dir, file)
-                idx_entry = {}
-                idx_path = out_dir / "index.json"
-                if idx_path.exists():
-                    try:
-                        for c in json.loads(idx_path.read_text(encoding="utf-8")):
-                            if c.get("file") == file:
-                                idx_entry = c
-                                break
-                    except Exception:
-                        pass
+            detail = _load_clip_detail(out_dir, file)
+            idx_entry = {}
+            idx_path = out_dir / "index.json"
+            if idx_path.exists():
+                try:
+                    for c in json.loads(idx_path.read_text(encoding="utf-8")):
+                        if c.get("file") == file:
+                            idx_entry = c
+                            break
+                except Exception:
+                    pass
 
-                if use_per_clip:
-                    title = (
-                        detail.get("title")
-                        or detail.get("hook")
-                        or idx_entry.get("title")
-                        or idx_entry.get("hook")
-                        or Path(file).stem
-                    )
-                    description = (
-                        detail.get("post_caption")
-                        or detail.get("description")
-                        or idx_entry.get("post_caption")
-                        or idx_entry.get("description")
-                        or ""
-                    )
-                    tags = detail.get("hashtags") or idx_entry.get("hashtags") or []
-                else:
-                    title = global_title or Path(file).stem
-                    description = global_desc
-                    tags = []
+            if use_per_clip:
+                title = (
+                    detail.get("title")
+                    or detail.get("hook")
+                    or idx_entry.get("title")
+                    or idx_entry.get("hook")
+                    or Path(file).stem
+                )
+                description = (
+                    detail.get("post_caption")
+                    or detail.get("description")
+                    or idx_entry.get("post_caption")
+                    or idx_entry.get("description")
+                    or ""
+                )
+                tags = detail.get("hashtags") or idx_entry.get("hashtags") or []
+            else:
+                title = global_title or Path(file).stem
+                description = global_desc
+                tags = []
 
-                posted_platforms = []
-                drafts = []
-                errors = []
+            posted_platforms = []
+            drafts = []
+            errors = []
+            with _BATCH_LOCK:
                 _BATCH_STATE["current"] = f"{file} — uploading…"
 
-                for plat in platforms:
-                    try:
-                        res = publish_mod.publish_clip(
-                            plat,
-                            mp4,
-                            title=str(title)[:100],
-                            description=str(description),
-                            tags=list(tags) if tags else None,
-                            privacy=privacy,
-                            wait_finisher=True,
-                        )
-                        (drafts if res.get("status") == "draft" else posted_platforms).append(plat)
-                    except Exception as e:
-                        err_msg = str(e)
-                        print(f"[batch] {file} [{plat}] error: {err_msg}", file=sys.stderr, flush=True)
-                        errors.append({"file": file, "platform": plat, "error": err_msg})
+            for plat in platforms:
+                try:
+                    res = publish_mod.publish_clip(
+                        plat,
+                        mp4,
+                        title=str(title)[:100],
+                        description=str(description),
+                        tags=list(tags) if tags else None,
+                        privacy=privacy,
+                        wait_finisher=True,
+                    )
+                    (drafts if res.get("status") == "draft" else posted_platforms).append(plat)
+                except Exception as e:
+                    err_msg = str(e)
+                    print(f"[batch] {file} [{plat}] error: {err_msg}", file=sys.stderr, flush=True)
+                    errors.append({"file": file, "platform": plat, "error": err_msg})
+                    with _BATCH_LOCK:
                         _BATCH_STATE["errors"].append({"file": file, "platform": plat, "error": err_msg})
 
+            with _BATCH_LOCK:
                 if (posted_platforms or drafts) and not errors:
                     _BATCH_STATE["succeeded"] += 1
                 else:
                     _BATCH_STATE["failed"] += 1
 
-                if posted_platforms:
-                    try:
-                        cleanup_mod.mark_posted(out_dir, file, posted_platforms)
-                    except Exception:
-                        pass
+            if posted_platforms:
+                try:
+                    cleanup_mod.mark_posted(out_dir, file, posted_platforms)
+                except Exception:
+                    pass
 
-                if delete_after and not errors and not drafts and posted_platforms:
-                    try:
-                        cleanup_mod.delete_clip_files(out_dir, file)
-                    except Exception:
-                        pass
+            if delete_after and not errors and not drafts and posted_platforms:
+                try:
+                    cleanup_mod.delete_clip_files(out_dir, file)
+                except Exception:
+                    pass
 
+            with _BATCH_LOCK:
                 _BATCH_STATE["done"] = idx
-                if idx < len(clips):
-                    time.sleep(3.0)
+            if idx < len(clips):
+                time.sleep(3.0)
 
+        with _BATCH_LOCK:
             _BATCH_STATE["message"] = "done"
             _BATCH_STATE["finished_at"] = time.time()
-        except Exception as e:
+    except Exception as e:
+        with _BATCH_LOCK:
             _BATCH_STATE["errors"].append({"file": "batch", "error": str(e)})
             _BATCH_STATE["failed"] += 1
             _BATCH_STATE["message"] = f"error: {e}"
-        finally:
+    finally:
+        with _BATCH_LOCK:
             _BATCH_STATE["busy"] = False
             _BATCH_STATE["current"] = ""
-            try:
-                build(cfg, con, creators)
-            except Exception:
-                pass
+        try:
+            build(cfg, con, creators)
+        except Exception:
+            pass
 
 
 def serve_dashboard(
@@ -2268,3 +2277,4 @@ if __name__ == "__main__":
     args = ap.parse_args()
     cfg, con = _load_cfg_and_con()
     serve_dashboard(cfg, con, host=args.host, port=args.port)
+```[cite: 4]
