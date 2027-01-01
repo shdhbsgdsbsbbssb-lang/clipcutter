@@ -140,7 +140,7 @@ def publish_tiktok_autotok(
             "Set CLIPCUTTER_TIKTOK_ACCOUNT (or pass account=) after running `autotok login -n <name>`."
         )
 
-    visibility = "private" if (privacy or "").strip().lower() == "private" else "public"
+    visibility = "1" if (privacy or "").strip().lower() == "private" else "0"
     cmd = [
         "autotok",
         "upload",
