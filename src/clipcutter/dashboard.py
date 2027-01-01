@@ -2124,7 +2124,7 @@ def serve_dashboard(
                     print(f"[dashboard] publish error: {e}", file=sys.stderr, flush=True)
                     self._send_json(500, {"ok": False, "error": str(e)})
                 return
-.
+
 
             if parsed.path == "/api/download":
                 qs = urllib.parse.parse_qs(parsed.query)
