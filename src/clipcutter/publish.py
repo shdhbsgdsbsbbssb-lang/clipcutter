@@ -278,11 +278,11 @@ def publish_clip(
             fallback_inbox=fallback,
         )
     if platform == "instagram":
-        if (privacy or "").strip().lower() != "public":
-            raise ValueError("Instagram Reels always post publicly. Set Privacy to Public to publish there.")
-        extra = " ".join(t for t in tags or [] if t and t not in description)
+        extra = " ".join(t for t in tags or [] if t and t not in (description or ""))
         caption = f"{description or title} {extra}".strip()
-        return social.publish_instagram(Path(video_path), caption)
-    if platform in ("x", "threads", "linkedin", "facebook"):
-        return publish_creator_publish(platform, video_path, title, description, tags)
-    raise ValueError(f"Unsupported publish platform: {platform}")
+        mode = (os.environ.get("CLIPCUTTER_IG_MODE") or "instagrapi").strip().lower()
+        if mode == "api":
+            if (privacy or "").strip().lower() != "public":
+                raise ValueError("Instagram Reels always post publicly. Set Privacy to Public to publish there.")
+            return social.publish_instagram(Path(video_path), caption)
+        return publish_instagram_instagrapi(Path(video_path), caption)
