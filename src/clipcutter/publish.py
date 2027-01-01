@@ -180,7 +180,42 @@ def publish_tiktok_autotok(
         "status": "published",
         "via": "autotok",
     }
+def publish_instagram_instagrapi(
+    video_path: Path,
+    caption: str,
+    session_file: Path | str | None = None,
+) -> dict:
+    """Upload a Reel directly to Instagram via instagrapi using a saved session."""
+    from instagrapi import Client
 
+    sess = Path(
+        session_file
+        or os.environ.get("CLIPCUTTER_IG_SESSION")
+        or "ig_session.json"
+    )
+    if not sess.exists():
+        raise RuntimeError(
+            f"Instagram session file not found at {sess}. "
+            "Generate one with cl.login(...) and cl.dump_settings('ig_session.json')."
+        )
+
+    cl = Client()
+    cl.load_settings(str(sess))
+    username = os.environ.get("CLIPCUTTER_IG_USERNAME")
+    password = os.environ.get("CLIPCUTTER_IG_PASSWORD")
+    if username and password:
+        cl.login(username, password)
+        cl.dump_settings(str(sess))
+
+    media = cl.clip_upload(str(Path(video_path)), caption=caption[:2200])
+    return {
+        "platform": "instagram",
+        "id": str(media.pk),
+        "code": media.code,
+        "url": f"https://www.instagram.com/reel/{media.code}/",
+        "status": "published",
+        "via": "instagrapi",
+    }
 
 def publish_creator_publish(
     platform: str,
