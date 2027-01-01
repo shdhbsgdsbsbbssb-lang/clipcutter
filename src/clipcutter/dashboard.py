@@ -1984,7 +1984,7 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
 
             if delete_after and not errors and not drafts and posted_platforms:
                 try:
-                    cleanup_mod.delete_clip_files(out_dir, file)
+                    cleanup_mod.delete_clip_files(out_dir, file, cfg=cfg)
                 except Exception:
                     pass
 
@@ -2065,11 +2065,66 @@ def serve_dashboard(
         def do_GET(self):
             parsed = urlparse(self.path)
 
-            if parsed.path == "/api/publish_status":
-                with _BATCH_LOCK:
-                    state = dict(_BATCH_STATE)
-                self._send_json(200, state)
+            if parsed.path == "/api/publish":
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": f"bad request: {e}"})
+                    return
+                try:
+                    out_dir = Path(payload["out_dir"]).resolve()
+                    file = payload["file"]
+                    platforms = payload.get("platforms") or ["youtube"]
+                    title = payload.get("title") or ""
+                    description = payload.get("description") or ""
+                    tags = payload.get("tags") or []
+                    privacy = payload.get("privacy") or "unlisted"
+                    delete_after = bool(payload.get("delete_after", True))
+                    mp4 = out_dir / file
+                    if not mp4.exists():
+                        self._send_json(404, {"ok": False, "error": "clip file not found"})
+                        return
+
+                    results = []
+                    errors = []
+                    posted_platforms = []
+                    drafts = []
+                    for plat in platforms:
+                        try:
+                            res = publish_mod.publish_clip(
+                                plat, mp4, title=title, description=description,
+                                tags=tags, privacy=privacy,
+                                wait_finisher=False,
+                            )
+                            results.append(res)
+                            (drafts if res.get("status") == "draft" else posted_platforms).append(plat)
+                        except Exception as e:
+                            errors.append({"platform": plat, "error": str(e)})
+
+                    if posted_platforms:
+                        cleanup_mod.mark_posted(out_dir, file, posted_platforms)
+
+                    deleted = False
+                    if delete_after and not errors and not drafts and posted_platforms:
+                        cleanup_mod.delete_clip_files(out_dir, file, cfg=cfg)
+                        deleted = True
+
+                    try:
+                        build(cfg, con, creators)
+                    except Exception:
+                        pass
+
+                    self._send_json(200, {
+                        "ok": not errors,
+                        "results": results,
+                        "errors": errors,
+                        "deleted": deleted,
+                    })
+                except Exception as e:
+                    print(f"[dashboard] publish error: {e}", file=sys.stderr, flush=True)
+                    self._send_json(500, {"ok": False, "error": str(e)})
                 return
+.
 
             if parsed.path == "/api/download":
                 qs = urllib.parse.parse_qs(parsed.query)
