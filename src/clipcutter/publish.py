@@ -126,6 +126,62 @@ def publish_youtube(
         raise RuntimeError(f"YouTube upload failed: {err[-800:]}")
 
 
+def publish_tiktok_autotok(
+    video_path: Path,
+    title: str,
+    account: str | None = None,
+    privacy: str = "public",
+    fallback_inbox: bool = False,
+) -> dict:
+    """Publish directly to TikTok via the autotok CLI using a saved session."""
+    acct = (account or os.environ.get("CLIPCUTTER_TIKTOK_ACCOUNT") or "").strip()
+    if not acct:
+        raise RuntimeError(
+            "Set CLIPCUTTER_TIKTOK_ACCOUNT (or pass account=) after running `autotok login -n <name>`."
+        )
+
+    visibility = "private" if (privacy or "").strip().lower() == "private" else "public"
+    cmd = [
+        "autotok",
+        "upload",
+        "-u", acct,
+        "-v", str(Path(video_path)),
+        "-t", title[:2200],
+        "--visibility", visibility,
+    ]
+
+    env = _utf8_env()
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        if fallback_inbox:
+            return social.publish_tiktok(Path(video_path))
+        raise RuntimeError(
+            "autotok CLI not found. Install it with `uv tool install autotok` (or `uv add autotok`)."
+        ) from exc
+
+    combined = (res.stdout or "") + "\n" + (res.stderr or "")
+    if res.returncode != 0:
+        if fallback_inbox:
+            return social.publish_tiktok(Path(video_path))
+        raise RuntimeError(f"autotok upload failed: {combined.strip()[-800:]}")
+
+    last_line = (res.stdout or "").strip().splitlines()[-1] if (res.stdout or "").strip() else ""
+    return {
+        "platform": "tiktok",
+        "id": last_line or "autotok",
+        "status": "published",
+        "via": "autotok",
+    }
+
+
 def publish_creator_publish(
     platform: str,
     video_path: Path,
@@ -164,17 +220,28 @@ def publish_clip(
     if platform == "tiktok":
         extra = " ".join(t for t in tags or [] if t and t not in (description or ""))
         caption = f"{description or title} {extra}".strip()
-        privacy_map = {
-            "public": "PUBLIC_TO_EVERYONE",
-            "unlisted": "MUTUAL_FOLLOW_FRIENDS",
-            "private": "SELF_ONLY",
-        }
-        tiktok_privacy = privacy_map.get((privacy or "private").strip().lower(), "SELF_ONLY")
-        return social.publish_tiktok_direct(
+        mode = (os.environ.get("CLIPCUTTER_TIKTOK_MODE") or "autotok").strip().lower()
+        if mode == "inbox":
+            return social.publish_tiktok(Path(video_path))
+        if mode == "api_direct":
+            privacy_map = {
+                "public": "PUBLIC_TO_EVERYONE",
+                "unlisted": "MUTUAL_FOLLOW_FRIENDS",
+                "private": "SELF_ONLY",
+            }
+            tiktok_privacy = privacy_map.get((privacy or "private").strip().lower(), "SELF_ONLY")
+            return social.publish_tiktok_direct(
+                Path(video_path),
+                title=caption,
+                privacy_level=tiktok_privacy,
+            )
+        fallback = (os.environ.get("CLIPCUTTER_TIKTOK_FALLBACK_INBOX") or "").strip().lower() in ("1", "true", "yes")
+        return publish_tiktok_autotok(
             Path(video_path),
             title=caption,
-            privacy_level=tiktok_privacy,
-        ) 
+            privacy=privacy,
+            fallback_inbox=fallback,
+        )
     if platform == "instagram":
         if (privacy or "").strip().lower() != "public":
             raise ValueError("Instagram Reels always post publicly. Set Privacy to Public to publish there.")
