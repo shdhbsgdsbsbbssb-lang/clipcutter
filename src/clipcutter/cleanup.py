@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 from pathlib import Path
@@ -41,7 +42,7 @@ def touch_clip(out_dir: Path, file: str) -> None:
             pass
 
 
-def mark_posted(out_dir: Path, file: str, platforms: list[str]) -> None:
+def mark_posted(out_dir: Path, file: str, platforms: list[str], delete_after: bool = False) -> None:
     now = time.time()
     for p in (_meta_path(out_dir, file), out_dir / "index.json"):
         if not p.exists():
@@ -53,11 +54,13 @@ def mark_posted(out_dir: Path, file: str, platforms: list[str]) -> None:
                     if c.get("file") == file:
                         c["posted_at"] = now
                         c["posted_platforms"] = platforms
+                        c["delete_after_post"] = delete_after
                         c["last_touched"] = now
                         break
             elif isinstance(data, dict):
                 data["posted_at"] = now
                 data["posted_platforms"] = platforms
+                data["delete_after_post"] = delete_after
                 data["last_touched"] = now
             p.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         except Exception:
@@ -94,19 +97,17 @@ def delete_vod_work(cfg: dict, vod_id: str, known_video: str | None = None) -> i
                         pass
             shutil.rmtree(vod_work, ignore_errors=True)
 
-    # 3. Remove matching downloaded VOD + sidecar files (.json3, .live_chat.json, etc.) in .work/downloads/
+    # 3. Remove the downloaded VOD + sidecars (captions, live chat) in .work/downloads/.
+    # Exact ID match, so one video's ID can't match another that merely contains it.
     dl_dir = work_root / "downloads"
     if dl_dir.exists() and vod_id:
-        target = _norm_slug(vod_id)
-        tail = target.split("youtube", 1)[-1] if "youtube" in target else target
         for p in list(dl_dir.iterdir()):
-            if not p.is_file():
-                continue
-            stem_slug = _norm_slug(p.name.split(".")[0])
-            if (target and target in stem_slug) or (len(tail) >= 6 and tail in stem_slug):
+            slug = re.sub(r"[^A-Za-z0-9_-]+", "_", p.name.split(".")[0]).strip("_")[:60]
+            if p.is_file() and slug.lower() == vod_id.lower():
                 try:
-                    freed += p.stat().st_size
+                    size = p.stat().st_size
                     p.unlink()
+                    freed += size
                 except OSError:
                     pass
 
@@ -126,12 +127,16 @@ def delete_clip_files(out_dir: Path, file: str, cfg: dict | None = None) -> int:
         except Exception:
             pass
 
-    for p in (mp4, meta):
+    # If the video can't be removed (e.g. open in another program), raise and keep
+    # the metadata, so the clip stays listed and can be retried.
+    mp4.unlink(missing_ok=True)
+    stem = Path(file).stem
+    for p in (meta, out_dir / f".tmp_{stem}.mp4", out_dir / f"{stem}.edit.mp4"):
         try:
-            if p.exists():
-                p.unlink()
-        except Exception:
+            p.unlink(missing_ok=True)
+        except OSError:
             pass
+    shutil.rmtree(out_dir / f"trim_work_{stem}", ignore_errors=True)
 
     vod_finished = False
     idx = out_dir / "index.json"
@@ -156,6 +161,10 @@ def delete_clip_files(out_dir: Path, file: str, cfg: dict | None = None) -> int:
 
     freed = 0
     if vod_finished and cfg is not None:
+        # another output folder with the same VOD ID may still need the cache
+        root = Path(cfg.get("output_dir", "output")).resolve()
+        if any(i.parent.name == out_dir.name for i in root.rglob("index.json")):
+            return 0
         freed = delete_vod_work(cfg, out_dir.name, known_video=known_video)
     return freed
 
@@ -186,13 +195,18 @@ def run_cleanup(cfg: dict, delete_posted: bool = True,
                 continue
             mp4 = sub / f
             if not mp4.exists():
+                # removed outside the app: drop the entry so the VOD can still be cleaned up
+                try:
+                    stats["freed_bytes"] += delete_clip_files(sub, f, cfg=cfg)
+                except OSError:
+                    pass
                 continue
 
             if not c.get("last_touched") and not c.get("posted_at"):
                 touch_clip(sub, f)
                 continue
 
-            posted = bool(c.get("posted_at"))
+            posted = bool(c.get("posted_at") and c.get("delete_after_post"))
             last = float(c.get("last_touched") or c.get("posted_at") or mp4.stat().st_mtime)
 
             reason = None
@@ -203,7 +217,10 @@ def run_cleanup(cfg: dict, delete_posted: bool = True,
 
             if reason:
                 size = mp4.stat().st_size if mp4.exists() else 0
-                work_freed = delete_clip_files(sub, f, cfg=cfg)
+                try:
+                    work_freed = delete_clip_files(sub, f, cfg=cfg)
+                except OSError:
+                    continue
                 stats["deleted_files"] += 1
                 stats["freed_bytes"] += size + work_freed
                 if reason == "posted":
