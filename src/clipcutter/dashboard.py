@@ -104,6 +104,8 @@ function updateSelCount(){
   if (countEl) countEl.textContent = n + ' selected';
   const btn = document.getElementById('btnPublishSel');
   if (btn) btn.disabled = (n === 0);
+  const del = document.getElementById('btnDeleteSel');
+  if (del) del.disabled = (n === 0);
   const allCb = document.getElementById('selAll');
   if (allCb) allCb.checked = (cards.length > 0 && n === cards.length);
 }
@@ -325,14 +327,54 @@ async function pollBatchStatus(){
 }
 
 async function cleanNow(){
-  if (!confirm('Delete posted clips and clips untouched for 14+ days?')) return;
+  if (!confirm('Delete posted clips marked for deletion and clips untouched for 14+ days?')) return;
   const res = await fetch('/api/cleanup', {method: 'POST'});
   const data = await res.json();
   alert('Deleted ' + (data.deleted_files || 0) + ' files, freed ' + Math.round((data.freed_bytes || 0) / 1e6) + ' MB');
   location.reload();
 }
 
+function releaseVideo(v){
+  if (!v.getAttribute('src')) return;
+  v.pause();
+  v.removeAttribute('src');
+  v.preload = 'none';
+  v.load();
+}
+
+// Only videos on or near the screen hold any data.
+function lazyVideos(){
+  const io = new IntersectionObserver(entries => entries.forEach(en => {
+    const v = en.target;
+    if (en.isIntersecting) {
+      if (!v.getAttribute('src')) { v.preload = 'metadata'; v.src = v.dataset.src; }
+    } else if (!document.fullscreenElement) {
+      releaseVideo(v);
+    }
+  }), {rootMargin: '200px'});
+  document.querySelectorAll('video[data-src]').forEach(v => io.observe(v));
+}
+
+async function deleteCards(cards){
+  if (!cards.length) return;
+  if (!confirm('Permanently delete ' + cards.length + ' clip(s)? Deleting the last clip from a VOD also deletes the downloaded VOD.')) return;
+  cards.forEach(c => releaseVideo(c.querySelector('video')));
+  try {
+    const res = await fetch('/api/delete', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({clips: cards.map(c => ({out_dir: c.dataset.outDir, file: c.dataset.file}))})
+    });
+    const data = await res.json();
+    if (!data.ok) alert('Delete failed: ' + (data.error || data.errors.join('\\n')));
+  } catch (e) {
+    alert('Delete failed: ' + e.message);
+  }
+  location.reload();
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+  lazyVideos();
   updateSelCount();
   pollBatchStatus();
 });
@@ -1656,7 +1698,7 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
 
         clip_html.append(
             f'<div class="clip" data-out-dir="{_e(out_dir)}" data-file="{_e(file)}">'
-            f'<video src="{_e(c["_path"])}" controls preload="metadata" playsinline></video>'
+            f'<video data-src="{_e(c["_path"])}" controls preload="none" playsinline></video>'
             f'<div class="b">'
             f'<div class="clip-head">'
             f'<label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--mut);">'
@@ -1668,6 +1710,7 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
             f'<b>{_e(c.get("hook", ""))}</b><div class="cap">{_e(cap)}</div>'
             f'<div><button data-copy="{_e(cap)}">copy caption</button> '
             f'<button class="btn-sm" onclick="openPublish(this)">Publish</button> '
+            f'<button class="btn-sm" onclick="deleteCards([_clipCard(this)])">Delete</button> '
             f'<a class="sub" href="{_e(dl_url)}" download>download</a></div>'
             f'<div class="trim">'
             f'<div class="trim-row"><span>Lang</span>'
@@ -1705,6 +1748,7 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
   </label>
   <span id="selCount" class="info">0 selected</span>
   <button id="btnPublishSel" onclick="openBatchPublish()" disabled>Publish selected</button>
+  <button id="btnDeleteSel" class="btn-sm" onclick="deleteCards(getSelectedCards())" disabled>Delete selected</button>
 </div>
 {'<div class="clips">' + ''.join(clip_html) + '</div>' if clip_html else '<div class="empty">no clips yet: run <code>clipcutter track</code></div>'}
 <h2>Creators</h2><div class="creators">{''.join(cr_html) or '<div class="empty">add one: clipcutter add &lt;channel url&gt;</div>'}</div>
@@ -1978,7 +2022,8 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
 
             if posted_platforms:
                 try:
-                    cleanup_mod.mark_posted(out_dir, file, posted_platforms)
+                    cleanup_mod.mark_posted(out_dir, file, posted_platforms,
+                        delete_after and not errors and not drafts)
                 except Exception:
                     pass
 
@@ -2065,67 +2110,6 @@ def serve_dashboard(
         def do_GET(self):
             parsed = urlparse(self.path)
 
-            if parsed.path == "/api/publish":
-                try:
-                    payload = json.loads(raw.decode("utf-8"))
-                except Exception as e:
-                    self._send_json(400, {"ok": False, "error": f"bad request: {e}"})
-                    return
-                try:
-                    out_dir = Path(payload["out_dir"]).resolve()
-                    file = payload["file"]
-                    platforms = payload.get("platforms") or ["youtube"]
-                    title = payload.get("title") or ""
-                    description = payload.get("description") or ""
-                    tags = payload.get("tags") or []
-                    privacy = payload.get("privacy") or "unlisted"
-                    delete_after = bool(payload.get("delete_after", True))
-                    mp4 = out_dir / file
-                    if not mp4.exists():
-                        self._send_json(404, {"ok": False, "error": "clip file not found"})
-                        return
-
-                    results = []
-                    errors = []
-                    posted_platforms = []
-                    drafts = []
-                    for plat in platforms:
-                        try:
-                            res = publish_mod.publish_clip(
-                                plat, mp4, title=title, description=description,
-                                tags=tags, privacy=privacy,
-                                wait_finisher=False,
-                            )
-                            results.append(res)
-                            (drafts if res.get("status") == "draft" else posted_platforms).append(plat)
-                        except Exception as e:
-                            errors.append({"platform": plat, "error": str(e)})
-
-                    if posted_platforms:
-                        cleanup_mod.mark_posted(out_dir, file, posted_platforms)
-
-                    deleted = False
-                    if delete_after and not errors and not drafts and posted_platforms:
-                        cleanup_mod.delete_clip_files(out_dir, file, cfg=cfg)
-                        deleted = True
-
-                    try:
-                        build(cfg, con, creators)
-                    except Exception:
-                        pass
-
-                    self._send_json(200, {
-                        "ok": not errors,
-                        "results": results,
-                        "errors": errors,
-                        "deleted": deleted,
-                    })
-                except Exception as e:
-                    print(f"[dashboard] publish error: {e}", file=sys.stderr, flush=True)
-                    self._send_json(500, {"ok": False, "error": str(e)})
-                return
-
-
             if parsed.path == "/api/download":
                 qs = urllib.parse.parse_qs(parsed.query)
                 out_dir_s = qs.get("out_dir", [""])[0]
@@ -2145,13 +2129,8 @@ def serve_dashboard(
                     cleanup_mod.touch_clip(out_dir_p, file_s)
                 except Exception:
                     pass
-                data = target_file.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "video/mp4")
-                self.send_header("Content-Disposition", 'attachment; filename="' + target_file.name + '"')
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                self._send_file(target_file, "video/mp4",
+                                {"Content-Disposition": 'attachment; filename="' + target_file.name + '"'})
                 return
 
             rel = unquote(parsed.path).lstrip("/")
@@ -2172,13 +2151,48 @@ def serve_dashboard(
             ctype, _ = mimetypes.guess_type(str(target))
             if target.suffix.lower() == ".html":
                 ctype = "text/html; charset=utf-8"
-            data = target.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", ctype or "application/octet-stream")
-            self.send_header("Content-Length", str(len(data)))
+            self._send_file(target, ctype or "application/octet-stream")
+
+        def _send_file(self, path: Path, ctype: str, extra: dict | None = None):
+            """Stream a file in small chunks, honoring Range requests."""
+            size = path.stat().st_size
+            start, end, code = 0, size - 1, 200
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
+            if m and (m[1] or m[2]):
+                if m[1]:
+                    start = int(m[1])
+                    end = min(int(m[2]), size - 1) if m[2] else size - 1
+                else:
+                    start = max(0, size - int(m[2]))
+                if start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                code = 206
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
             self.send_header("Cache-Control", "no-store")
+            if code == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                pos = start
+                while pos <= end:
+                    # reopen per chunk: a stalled player must not lock the file (Windows)
+                    with path.open("rb") as fh:
+                        fh.seek(pos)
+                        chunk = fh.read(min(262144, end - pos + 1))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    pos += len(chunk)
+            except (ConnectionError, FileNotFoundError):
+                pass
 
         def do_POST(self):
             parsed = urlparse(self.path)
@@ -2196,6 +2210,36 @@ def serve_dashboard(
                     except Exception:
                         pass
                     self._send_json(200, {"ok": True, **stats})
+                except Exception as e:
+                    self._send_json(500, {"ok": False, "error": str(e)})
+                return
+
+            if parsed.path == "/api/delete":
+                if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                    self.send_error(415)
+                    return
+                if _BATCH_STATE.get("busy"):
+                    self._send_json(409, {"ok": False, "error": "batch publish in progress"})
+                    return
+                try:
+                    items = json.loads(raw.decode("utf-8"))["clips"]
+                    deleted, errors = 0, []
+                    with _TRIM_LOCK:
+                        for item in items:
+                            out_dir = Path(item["out_dir"]).resolve()
+                            file = str(item["file"])
+                            try:
+                                if not out_dir.is_relative_to(out_root) or out_dir == out_root:
+                                    raise ValueError("folder is outside the output directory")
+                                listed = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
+                                if Path(file).name != file or not any(c.get("file") == file for c in listed):
+                                    raise ValueError("clip not found")
+                                cleanup_mod.delete_clip_files(out_dir, file, cfg=cfg)
+                                deleted += 1
+                            except (OSError, ValueError) as e:
+                                errors.append(f"{file}: {e}")
+                    build(cfg, con, creators)
+                    self._send_json(200, {"ok": not errors, "deleted": deleted, "errors": errors})
                 except Exception as e:
                     self._send_json(500, {"ok": False, "error": str(e)})
                 return
@@ -2258,12 +2302,16 @@ def serve_dashboard(
                             errors.append({"platform": plat, "error": str(e)})
 
                     if posted_platforms:
-                        cleanup_mod.mark_posted(out_dir, file, posted_platforms)
+                        cleanup_mod.mark_posted(out_dir, file, posted_platforms,
+                        delete_after and not errors and not drafts)
 
                     deleted = False
                     if delete_after and not errors and not drafts and posted_platforms:
-                        cleanup_mod.delete_clip_files(out_dir, file)
-                        deleted = True
+                        try:
+                            cleanup_mod.delete_clip_files(out_dir, file, cfg=cfg)
+                            deleted = True
+                        except OSError as e:
+                            print(f"[dashboard] delete failed, will retry: {e}", file=sys.stderr)
 
                     try:
                         build(cfg, con, creators)
