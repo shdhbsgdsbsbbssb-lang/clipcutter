@@ -143,6 +143,7 @@ async function applyTrim(btn){
   const lang = langEl ? langEl.value : 'original';
   const outDir = card.dataset.outDir;
   const file = card.dataset.file;
+  const cutSilence = parseFloat(card.querySelector('.silence').value);
 
   if (!(end > start)) {
     status.textContent = 'end must be > start';
@@ -157,7 +158,7 @@ async function applyTrim(btn){
     const res = await fetch('/api/trim', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({out_dir: outDir, file: file, start: start, end: end, lang: lang})
+      body: JSON.stringify({out_dir: outDir, file: file, start: start, end: end, lang: lang, cut_silence: cutSilence})
     });
     const text = await res.text();
     let data = {};
@@ -165,7 +166,7 @@ async function applyTrim(btn){
     if (!res.ok || !data.ok) {
       throw new Error(data.error || text || ('HTTP ' + res.status));
     }
-    status.textContent = 'done ✓ (' + (data.words || '?') + ' words)';
+    status.textContent = 'done ✓ (' + (data.words || '?') + ' words' + (cutSilence ? ', ' + data.removed + 's of silence cut' : '') + ')';
     status.style.color = 'var(--acc)';
     const vid = card.querySelector('video');
     if (vid) {
@@ -173,7 +174,7 @@ async function applyTrim(btn){
       vid.src = base + '?t=' + Date.now();
       vid.load();
     }
-    setTimeout(() => location.reload(), 1500);
+    setTimeout(() => location.reload(), cutSilence ? 3500 : 1500);
   } catch (err) {
     card.querySelectorAll('button').forEach(b => b.disabled = false);
     status.textContent = 'error: ' + err.message;
@@ -1281,6 +1282,65 @@ def _loudest_second(video: Path, start: float, end: float) -> float:
     return (start + end) / 2.0
 
 
+def _silent_cuts(words: list[dict], start: float, end: float, min_gap: float) -> list[tuple[float, float]]:
+    """(from, to) stretches with no talking for at least min_gap seconds."""
+    spoken = []
+    for w in sorted(words, key=lambda w: w["s"]):
+        # captions often stretch a word until the next one starts, so cap its length
+        s, e = max(start, w["s"]), min(end, w["e"], w["s"] + 1.2)
+        if e > s:
+            spoken.append((s, e))
+    if not spoken:
+        return []
+    cuts, last = [], start
+    for s, e in spoken + [(end, end)]:
+        if s - last >= min_gap:
+            a = last if last == start else last + 0.6   # let the line land
+            b = s if s == end else s - 0.25             # resume just before talking
+            if s == end:
+                a = last + 1.5                          # keep a beat for the ending reaction
+            if b - a > 0.5:
+                cuts.append((a, b))
+        last = max(last, e)
+    return cuts
+
+
+def _cut_video(cfg: dict, video: Path, cuts: list[tuple[float, float]], duration: float) -> None:
+    """Remove the cuts from a rendered clip, with a quick dip to black at each join."""
+    from . import system
+
+    keep, pos = [], 0.0
+    for a, b in cuts:
+        if a - pos > 0.1:
+            keep.append((pos, a))
+        pos = b
+    if duration - pos > 0.1:
+        keep.append((pos, duration))
+    parts, labels, d = [], "", 0.15
+    for i, (a, b) in enumerate(keep):
+        vf, af = f"trim={a:.3f}:{b:.3f},setpts=PTS-STARTPTS", f"atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS"
+        if i > 0:
+            vf += f",fade=t=in:st=0:d={d}"
+            af += f",afade=t=in:st=0:d={d}"
+        if i < len(keep) - 1:
+            vf += f",fade=t=out:st={max(0, b - a - d):.3f}:d={d}"
+            af += f",afade=t=out:st={max(0, b - a - d):.3f}:d={d}"
+        parts += [f"[0:v]{vf}[v{i}]", f"[0:a]{af}[a{i}]"]
+        labels += f"[v{i}][a{i}]"
+    parts.append(f"{labels}concat=n={len(keep)}:v=1:a=1[v][a]")
+    out = video.with_name(video.stem + ".cut.mp4")
+    res = subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(video), "-filter_complex", ";".join(parts),
+         "-map", "[v]", "-map", "[a]", *system.encoder_args(cfg["video"]["bitrate"]),
+         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0:
+        out.unlink(missing_ok=True)
+        video.unlink(missing_ok=True)
+        raise RuntimeError(f"cutting silence failed: {res.stderr[-800:]}")
+    out.replace(video)
+
+
 def trim_clip(
     cfg: dict,
     con: sqlite3.Connection,
@@ -1290,6 +1350,7 @@ def trim_clip(
     new_end: float,
     lang: str = "original",
     creators: list[dict] | None = None,
+    cut_silence: float = 0.0,
 ) -> dict:
     out_dir_p = Path(out_dir).resolve()
     idx_path = out_dir_p / "index.json"
@@ -1443,6 +1504,18 @@ def trim_clip(
             pass
         raise
 
+    removed = 0.0
+    if cut_silence > 0:
+        # original timings are more exact than translated ones
+        speech = _shift_words(all_words, -offset) or new_words
+        cuts = _silent_cuts(speech, local_start, local_end, cut_silence)
+        if cuts:
+            # clip time -> rendered time (the hook replay plays first)
+            shift = hook_dur - local_start
+            _cut_video(render_cfg, tmp_out, [(a + shift, b + shift) for a, b in cuts],
+                       _probe_video_info(tmp_out)[2])
+            removed = round(sum(b - a for a, b in cuts), 1)
+
     _, _, tmp_dur = _probe_video_info(tmp_out)
     if tmp_out.stat().st_size < 1000 or tmp_dur < 0.5:
         try:
@@ -1476,6 +1549,7 @@ def trim_clip(
         "file": file,
         "lang": eff_lang,
         "words": len(new_words),
+        "removed": removed,
     }
 
 
@@ -1760,6 +1834,9 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
             f'<div class="trim">'
             f'<div class="trim-row"><span>Lang</span>'
             f'<select class="lang">{"".join(lang_opts)}</select></div>'
+            f'<div class="trim-row"><span>Silence</span><select class="silence">'
+            f'<option value="0">Keep all</option><option value="5">Cut gaps over 5s</option>'
+            f'<option value="3">Cut gaps over 3s</option><option value="2">Cut gaps over 2s</option></select></div>'
             f'<div class="trim-row"><span>Start</span>'
             f'<button class="btn-sm" onclick="adjustTrim(this,-5,\'s\')">-5s</button>'
             f'<button class="btn-sm" onclick="adjustTrim(this,-1,\'s\')">-1s</button>'
@@ -2425,6 +2502,7 @@ def serve_dashboard(
             try:
                 with _TRIM_LOCK:
                     result = trim_clip(
+                        cut_silence=_safe_float(payload.get("cut_silence"), 0.0),
                         cfg=cfg,
                         con=con,
                         out_dir=out_dir,
