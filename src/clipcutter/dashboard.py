@@ -2,7 +2,7 @@
 
 Includes manual trim (+/- buttons), subtitle language selection, YouTube .json3
 caption recovery, single + batch publishing (YouTube + optional creator-publish),
-and automatic cleanup (posted clips + 14-day stale clips).
+and automatic cleanup (posted clips + clips older than 2 days).
 """
 from __future__ import annotations
 
@@ -328,7 +328,7 @@ async function pollBatchStatus(){
 }
 
 async function cleanNow(){
-  if (!confirm('Delete posted clips marked for deletion and clips untouched for 14+ days?')) return;
+  if (!confirm('Delete posted clips marked for deletion and clips older than 2 days?')) return;
   const res = await fetch('/api/cleanup', {method: 'POST'});
   const data = await res.json();
   alert('Deleted ' + (data.deleted_files || 0) + ' files, freed ' + Math.round((data.freed_bytes || 0) / 1e6) + ' MB');
@@ -1860,7 +1860,7 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
 <div class="stats"><div class="stat"><b>{len(creators_list)}</b><small>creators</small></div>
 <div class="stat"><b>{n_done}</b><small>videos clipped</small></div><div class="stat"><b>{n_clips}</b><small>clips ready</small></div>
 <div class="stat"><b>{n_queue}</b><small>in queue</small></div><div class="stat"><b>{n_fail}</b><small>failed</small></div></div>
-<div style="margin-top:12px;"><button class="btn-sm" onclick="cleanNow()">Clean old clips (posted + 14d stale)</button></div>
+<div style="margin-top:12px;"><button class="btn-sm" onclick="cleanNow()">Clean old clips (posted + older than 2 days)</button></div>
 <div id="batchStatus"><span id="batchStatusText"></span><div id="batchErrors" style="display:none;"></div></div></header>
 <main>
 <h2>Best clips (highest virality first)</h2>
@@ -2193,7 +2193,7 @@ def serve_dashboard(
     build(cfg, con, creators)
 
     try:
-        _stats = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=14)
+        _stats = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=cleanup_mod.STALE_DAYS_DEFAULT)
         if _stats.get("deleted_files"):
             print(f"[cleanup] startup deleted {_stats}", flush=True)
             build(cfg, con, creators)
@@ -2206,7 +2206,7 @@ def serve_dashboard(
             if _BATCH_STATE.get("busy"):
                 continue
             try:
-                _s = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=14)
+                _s = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=cleanup_mod.STALE_DAYS_DEFAULT)
                 if _s.get("deleted_files"):
                     print(f"[cleanup] deleted {_s}", flush=True)
                     try:
@@ -2327,7 +2327,7 @@ def serve_dashboard(
                     self._send_json(409, {"ok": False, "error": "batch publish in progress"})
                     return
                 try:
-                    stats = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=14)
+                    stats = cleanup_mod.run_cleanup(cfg, delete_posted=True, stale_days=cleanup_mod.STALE_DAYS_DEFAULT)
                     try:
                         build(cfg, con, creators)
                     except Exception:

@@ -1,4 +1,4 @@
-"""Automatic cleanup: delete posted clips, clips untouched for N days, and orphaned .work VOD caches."""
+"""Automatic cleanup: delete posted clips, clips older than N days, and orphaned .work VOD caches."""
 from __future__ import annotations
 
 import json
@@ -171,7 +171,7 @@ def delete_clip_files(out_dir: Path, file: str, cfg: dict | None = None) -> int:
 
 def run_cleanup(cfg: dict, delete_posted: bool = True,
                 stale_days: int = STALE_DAYS_DEFAULT) -> dict:
-    """Delete posted clips (if enabled), clips untouched for `stale_days`, and orphaned VOD work caches."""
+    """Delete posted clips (if enabled), clips older than `stale_days`, and orphaned VOD work caches."""
     out_root = Path(cfg["output_dir"]).resolve()
     now = time.time()
     cutoff = now - stale_days * 86400
@@ -202,17 +202,25 @@ def run_cleanup(cfg: dict, delete_posted: bool = True,
                     pass
                 continue
 
-            if not c.get("last_touched") and not c.get("posted_at"):
-                touch_clip(sub, f)
-                continue
+            # Age counts from when the clip was made. It is saved once, so a later
+            # re-render doesn't restart the clock.
+            created = c.get("created")
+            if not created:
+                created = c["created"] = mp4.stat().st_mtime
+                try:
+                    current = json.loads(idx.read_text(encoding="utf-8"))
+                    for entry in current:
+                        if entry.get("file") == f:
+                            entry["created"] = created
+                    idx.write_text(json.dumps(current, indent=2, ensure_ascii=False), encoding="utf-8")
+                except Exception:
+                    pass
 
             posted = bool(c.get("posted_at") and c.get("delete_after_post"))
-            last = float(c.get("last_touched") or c.get("posted_at") or mp4.stat().st_mtime)
-
             reason = None
             if delete_posted and posted:
                 reason = "posted"
-            elif last < cutoff:
+            elif float(created) < cutoff:
                 reason = "stale"
 
             if reason:
