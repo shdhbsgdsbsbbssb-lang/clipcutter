@@ -7,7 +7,7 @@ import shutil
 import time
 from pathlib import Path
 
-STALE_DAYS_DEFAULT = 14
+STALE_DAYS_DEFAULT = 2
 
 
 def _meta_path(out_dir: Path, file: str) -> Path:
