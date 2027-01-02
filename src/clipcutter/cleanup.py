@@ -169,6 +169,53 @@ def delete_clip_files(out_dir: Path, file: str, cfg: dict | None = None) -> int:
     return freed
 
 
+def sweep_orphan_vods(cfg: dict, min_age_days: float) -> int:
+    """Delete downloaded VODs and their work folders when no clip uses them any more
+    (left by earlier bugs, failed runs, or runs that made no clips). Returns bytes freed."""
+    work_root = Path(cfg.get("work_dir", ".work")).resolve()
+    out_root = Path(cfg["output_dir"]).resolve()
+    if not work_root.exists():
+        return 0
+    in_use = {i.parent.name.lower() for i in out_root.rglob("index.json")}
+
+    vods: dict[str, list[Path]] = {}
+    dl_dir = work_root / "downloads"
+    if dl_dir.is_dir():
+        for p in dl_dir.iterdir():
+            if p.is_file():
+                slug = re.sub(r"[^A-Za-z0-9_-]+", "_", p.name.split(".")[0]).strip("_")[:60]
+                vods.setdefault(slug.lower(), []).append(p)
+    for d in work_root.iterdir():
+        # only folders that are clearly a VOD cache; leave anything else alone
+        if d.is_dir() and d != dl_dir and (d.name.lower() in vods or any(d.glob("clip_*"))
+                                            or (d / "audio16k.pcm").exists()):
+            vods.setdefault(d.name.lower(), []).append(d)
+
+    freed = 0
+    cutoff = time.time() - min_age_days * 86400
+    for vod_id, paths in vods.items():
+        if not vod_id or vod_id in in_use:
+            continue
+        try:
+            files = [f for p in paths for f in ([p] if p.is_file() else p.rglob("*")) if f.is_file()]
+            # newest of modified/created: downloads can carry the upload date as "modified"
+            if any(max(f.stat().st_mtime, f.stat().st_ctime) > cutoff for f in files):
+                continue  # recent, possibly still being processed
+        except OSError:
+            continue
+        for f in files:
+            try:
+                size = f.stat().st_size
+                f.unlink()
+                freed += size
+            except OSError:
+                pass  # in use; picked up next time
+        for p in paths:
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+    return freed
+
+
 def run_cleanup(cfg: dict, delete_posted: bool = True,
                 stale_days: int = STALE_DAYS_DEFAULT) -> dict:
     """Delete posted clips (if enabled), clips older than `stale_days`, and orphaned VOD work caches."""
@@ -236,4 +283,5 @@ def run_cleanup(cfg: dict, delete_posted: bool = True,
                 else:
                     stats["deleted_stale"] += 1
 
+    stats["freed_bytes"] += sweep_orphan_vods(cfg, stale_days)
     return stats
