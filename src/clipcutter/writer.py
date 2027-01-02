@@ -274,7 +274,29 @@ def _ollama_up() -> bool:
         return False
 
 
-def _prompt(transcript: str, chat: list[str], title: str) -> str:
+def with_creator(title: str, creator: str) -> str:
+    """Make sure the creator's name is in the title, spelled as given (max 100 chars)."""
+    title, creator = title.strip(), (creator or "").strip()
+    if not creator:
+        return title[:100]
+    found = re.search(rf"(?<!\w){re.escape(creator)}(?!\w)", title, re.I)
+    if found and found.end() <= 100:
+        return (title[:found.start()] + creator + title[found.end():])[:100]
+    tail = f" | {creator} funny moments"
+    return title[:100 - len(tail)].rstrip() + tail
+
+
+def _creator_title(hook: str, creator: str, hindi: bool, rnd: random.Random) -> str:
+    """Title for the no-AI writer: lead with the creator and their own words if possible."""
+    if hook.count('"') >= 2:
+        return f'{creator} really said "{hook.split(chr(34))[1]}" 💀'
+    lines = (["{c} ne toh hila diya 😭", "{c} ke saath ye kya ho gaya 💀", "{c} ka reaction dekho 😂"] if hindi else
+             ["{c} was NOT ready for this 😭", "{c} lost it here 💀", "nobody warned {c} about this 😭",
+              "only {c} could make this happen 💀", "{c} chose chaos again 😭", "{c} will never live this down 💀"])
+    return rnd.choice(lines).format(c=creator)
+
+
+def _prompt(transcript: str, chat: list[str], title: str, creator: str = "") -> str:
     chat_part = "\n".join(f"- {c}" for c in chat[:25]) or "(no chat)"
     lang = ("The speaker talks in Hindi: write hooks in Hinglish (Hindi in Roman letters, "
             "like 'bhai ye kya ho gaya 💀'). " if is_hindi(transcript) else
@@ -284,6 +306,11 @@ def _prompt(transcript: str, chat: list[str], title: str) -> str:
         lang += (f"The video is about {t[0].upper()}. Only mention that game, never a different one "
                  "(e.g. don't call a GTA V stream GTA 6). ")
     lang += "If the speaker says a short, wild line, quoting it in the hook often works best. "
+    if creator:
+        lang += (f"The creator is {creator}. The title must include that name, spelled exactly. ")
+    lang += ("The title must be funny and specific to what happens in THIS clip: name the action, "
+             "reaction or quote. No generic lines like 'wait for it' or 'this is crazy'. "
+             "Don't invent events that are not in the transcript or chat. ")
     return (
         f"A clip from the video \"{title}\". {lang}Transcript of what the speaker says:\n\"\"\"{transcript}\"\"\"\n\n"
         f"Chat reactions at the peak moment:\n{chat_part}\n\n"
@@ -381,7 +408,8 @@ def _templates(transcript: str, chat: list[str], seed: int, title: str = "", avo
             "description": rnd.choice(questions), "hashtags": tags}
 
 
-def write(transcript: str, chat: list[str], cfg: dict, seed: int, title: str = "", avoid: set | None = None) -> dict:
+def write(transcript: str, chat: list[str], cfg: dict, seed: int, title: str = "", avoid: set | None = None,
+          creator: str = "") -> dict:
     style = cfg["style"]
     llm = cfg["llm"]
     provider = llm["provider"]
@@ -395,7 +423,7 @@ def write(transcript: str, chat: list[str], cfg: dict, seed: int, title: str = "
     system = "You write viral short-form video hooks and captions for gaming clips. " + STYLE_GUIDE[style]
     data = None
     used = "templates"
-    prompt = _prompt(transcript, chat, title)
+    prompt = _prompt(transcript, chat, title, creator)
     for p in chain:
         try:
             if p == "claude":
@@ -421,10 +449,19 @@ def write(transcript: str, chat: list[str], cfg: dict, seed: int, title: str = "
     tags = [t if t.startswith("#") else "#" + t for t in data.get("hashtags") or BASE_TAGS]
     if "#fyp" not in tags:
         tags.append("#fyp")
+    made = _clean(str(data.get("title", hook)), style)
+    description = _clean(str(data.get("description", "")), style)
+    if creator:
+        if used == "templates":
+            made = _creator_title(_clean(hook, style), creator, is_hindi(transcript), random.Random(seed))
+        tag = "#" + re.sub(r"\W", "", creator).lower()
+        if len(tag) > 1:
+            tags = [tag] + [t for t in tags if t.lower() != tag]
+        description = f"{description} 🎥 {creator}".strip()
     return {
         "hook": _clean(hook, style),
-        "title": _clean(str(data.get("title", hook)), style),
-        "description": _clean(str(data.get("description", "")), style),
+        "title": with_creator(made, creator),
+        "description": description,
         "hashtags": tags[:10],
         "writer": llm.get("api_service", "openai") if used == "openai" else used,
     }

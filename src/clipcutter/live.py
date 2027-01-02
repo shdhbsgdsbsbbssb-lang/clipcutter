@@ -340,7 +340,8 @@ class LiveSession:
         hook_start = max(m.start, peak - 1.0)
         transcript = " ".join(w["w"] for w in m.words)
         chat_near = [x for s in range(m.peak - 3, m.peak + 8) for x in samples.get(s, [])]
-        meta = writer.write(transcript, chat_near, cfg, seed=m.peak, title=self.title, avoid=self.used_hooks)
+        meta = writer.write(transcript, chat_near, cfg, seed=m.peak, title=self.title, avoid=self.used_hooks,
+                            creator=self.info.get("uploader") or self.info.get("channel") or "")
         self.used_hooks.add(meta["hook"].lower())
         clip = {"start": m.start - off, "end": m.end - off, "peak": float(peak) - off, "hook_start": hook_start - off,
                 "hook_dur": min(cfg["hook"]["seconds"], m.end - hook_start), "hook": meta["hook"],

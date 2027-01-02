@@ -163,7 +163,7 @@ def process(cfg: dict, con: sqlite3.Connection, log, limit: int | None = None) -
         con.execute("UPDATE videos SET status='processing', updated=? WHERE key=?", (time.time(), r["key"]))
         con.commit()
         try:
-            out_dir, index = pipeline.run(r["url"], cfg, out_sub=_slug(r["creator"]))
+            out_dir, index = pipeline.run(r["url"], {**cfg, "creator": r["creator"]}, out_sub=_slug(r["creator"]))
             con.execute("UPDATE videos SET status='done', out_dir=?, clips=?, error=NULL, updated=? WHERE key=?",
                         (str(out_dir), len(index), time.time(), r["key"]))
             done += 1

@@ -37,6 +37,7 @@ except Exception:
 
 from . import cleanup as cleanup_mod
 from . import publish as publish_mod
+from . import writer as writer_mod
 
 CSS = """
 :root{--bg:#0b0b10;--card:#15151d;--line:#262633;--txt:#ececf1;--mut:#8b8b9a;--acc:#c8ff2e;--bad:#ff5470;--warn:#ffb020}
@@ -186,9 +187,8 @@ let _pubCard = null;
 function openPublish(btn){
   _pubMode = 'single';
   _pubCard = _clipCard(btn);
-  const hookEl = _pubCard.querySelector('b');
   const capEl = _pubCard.querySelector('.cap');
-  document.getElementById('pubTitle').value = (hookEl ? hookEl.textContent : 'Clip').slice(0, 100);
+  document.getElementById('pubTitle').value = _pubCard.dataset.title;
   document.getElementById('pubDesc').value = capEl ? capEl.textContent : '';
   document.getElementById('pubPerClipWrap').style.display = 'none';
   document.getElementById('pubTitleWrap').style.display = 'block';
@@ -226,7 +226,7 @@ async function submitPublish(){
   try {
     if (_pubMode === 'batch') {
       const cards = getSelectedCards();
-      const items = cards.map(c => ({out_dir: c.dataset.outDir, file: c.dataset.file}));
+      const items = cards.map(c => ({out_dir: c.dataset.outDir, file: c.dataset.file, creator: c.dataset.creator}));
       const res = await fetch('/api/publish_batch', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -353,6 +353,26 @@ function lazyVideos(){
     }
   }), {rootMargin: '200px'});
   document.querySelectorAll('video[data-src]').forEach(v => io.observe(v));
+}
+
+async function retitle(btn){
+  const card = _clipCard(btn);
+  btn.disabled = true;
+  btn.textContent = 'writing…';
+  try {
+    const res = await fetch('/api/retitle', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({out_dir: card.dataset.outDir, file: card.dataset.file, creator: card.dataset.creator})
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error);
+    location.reload();
+  } catch (e) {
+    alert('New title failed: ' + e.message);
+    btn.disabled = false;
+    btn.textContent = 'New title';
+  }
 }
 
 async function deleteCards(cards){
@@ -1251,6 +1271,16 @@ def _trim_source(cfg: dict, out_dir: Path, clip: dict, file: str, meta: dict,
     return _find_source_video(cfg, out_dir, meta, min_duration=end), 0.0
 
 
+def _loudest_second(video: Path, start: float, end: float) -> float:
+    """Time (in the file) of the loudest second in [start, end]; the midpoint if audio can't be read."""
+    pcm = _extract_pcm_f32(video, start, end - start)
+    if pcm is not None and len(pcm):
+        rate = max(1, int(len(pcm) / (end - start)))
+        levels = [float((pcm[i:i + rate] ** 2).mean()) for i in range(0, len(pcm), rate)]
+        return min(end, start + levels.index(max(levels)) + 0.5)
+    return (start + end) / 2.0
+
+
 def trim_clip(
     cfg: dict,
     con: sqlite3.Connection,
@@ -1344,12 +1374,11 @@ def trim_clip(
     updated_clip["words"] = new_words  # file time, for this render
     updated_clip["transcript"] = " ".join(w["w"] for w in new_words).strip()
 
-    peak_val = _safe_float(updated_clip.get("peak"), 0.0)
+    # Remember the original highlight, so trimming past it and back again restores it.
+    orig_peak = _safe_float(detail.get("orig_peak", detail.get("peak", clip.get("peak"))), -1.0)
+    peak_val = orig_peak
     if not new_start <= peak_val <= new_end:
-        peak_val = (new_start + new_end) / 2.0
-    updated_clip.update(start=local_start, end=local_end, peak=peak_val - offset)
-    updated_clip["hook_start"] = 0.0
-    updated_clip["hook_dur"] = 0.0
+        peak_val = _loudest_second(source_video, local_start, local_end) + offset
     updated_clip.setdefault("hook", updated_clip.get("hook", "") or "")
 
     from . import render as render_mod
@@ -1380,6 +1409,15 @@ def trim_clip(
     hook_cfg = {"zoom": 1.15, "boom": True, "text": True}
     hook_cfg.update(cfg.get("hook") or {})
     render_cfg["hook"] = hook_cfg
+    # Same hook replay as the first render, unless it was switched off for this clip.
+    opts = detail.get("edit") or {}
+    hook_cfg["text"] = opts.get("hook_text", hook_cfg.get("text", True))
+    hook_start = max(new_start, peak_val - 1.0)
+    hook_dur = 0.0
+    if opts.get("hook_replay", hook_cfg.get("enabled", True)):
+        hook_dur = min(float(hook_cfg.get("seconds", 2.5)), new_end - hook_start)
+    updated_clip.update(start=local_start, end=local_end, peak=peak_val - offset,
+                        hook_start=hook_start - offset, hook_dur=hook_dur)
     render_cfg["video"] = {
         "width": 1080,
         "height": 1920,
@@ -1420,7 +1458,8 @@ def trim_clip(
     new_words = _shift_words(new_words, offset)  # back to stream time before saving
 
     _update_clip_files(out_dir_p, file, new_start, new_end, new_words, lang=eff_lang,
-                       extra={"video": str(source_video), "offset": offset, "peak": peak_val})
+                       extra={"video": str(source_video), "offset": offset, "peak": peak_val,
+                              "orig_peak": orig_peak if orig_peak >= 0 else peak_val})
     try:
         cleanup_mod.touch_clip(out_dir_p, file)
     except Exception:
@@ -1696,8 +1735,12 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
             + urllib.parse.quote(str(file), safe="")
         )
 
+        creator = "" if c["_creator"] == Path(out_dir).name else c["_creator"]
+        post_title = writer_mod.with_creator(str(c.get("title") or c.get("hook") or Path(file).stem), creator)
+
         clip_html.append(
-            f'<div class="clip" data-out-dir="{_e(out_dir)}" data-file="{_e(file)}">'
+            f'<div class="clip" data-out-dir="{_e(out_dir)}" data-file="{_e(file)}" '
+            f'data-title="{_e(post_title)}" data-creator="{_e(creator)}">'
             f'<video data-src="{_e(c["_path"])}" controls preload="none" playsinline></video>'
             f'<div class="b">'
             f'<div class="clip-head">'
@@ -1708,8 +1751,10 @@ def build(cfg: dict, con: sqlite3.Connection, creators: list[dict]) -> Path:
             f'<span class="sub">virality · {_e(c["_creator"])}</span></div>'
             f'</div>'
             f'<b>{_e(c.get("hook", ""))}</b><div class="cap">{_e(cap)}</div>'
+            f'<div class="cap">Title: {_e(post_title)}</div>'
             f'<div><button data-copy="{_e(cap)}">copy caption</button> '
             f'<button class="btn-sm" onclick="openPublish(this)">Publish</button> '
+            f'<button class="btn-sm" onclick="retitle(this)">New title</button> '
             f'<button class="btn-sm" onclick="deleteCards([_clipCard(this)])">Delete</button> '
             f'<a class="sub" href="{_e(dl_url)}" download>download</a></div>'
             f'<div class="trim">'
@@ -1969,13 +2014,14 @@ def _batch_worker(payload: dict, cfg: dict, con: sqlite3.Connection, creators: l
                     pass
 
             if use_per_clip:
-                title = (
+                creator = item.get("creator") or ""
+                title = writer_mod.with_creator(str(
                     detail.get("title")
                     or detail.get("hook")
                     or idx_entry.get("title")
                     or idx_entry.get("hook")
                     or Path(file).stem
-                )
+                ), creator)
                 description = (
                     detail.get("post_caption")
                     or detail.get("description")
@@ -2242,6 +2288,38 @@ def serve_dashboard(
                     self._send_json(200, {"ok": not errors, "deleted": deleted, "errors": errors})
                 except Exception as e:
                     self._send_json(500, {"ok": False, "error": str(e)})
+                return
+
+            if parsed.path == "/api/retitle":
+                try:
+                    item = json.loads(raw.decode("utf-8"))
+                    out_dir = Path(item["out_dir"]).resolve()
+                    if not out_dir.is_relative_to(out_root):
+                        raise ValueError("folder is outside the output directory")
+                    with _TRIM_LOCK:
+                        idx_path = out_dir / "index.json"
+                        clips_list = json.loads(idx_path.read_text(encoding="utf-8"))
+                        clip = next(c for c in clips_list if c.get("file") == item["file"])
+                        rec = {**clip, **_load_clip_detail(out_dir, item["file"])}
+                        meta = writer_mod.write(
+                            str(rec.get("transcript") or ""), [], cfg, seed=time.time_ns(),
+                            title=str(rec.get("source_title") or ""),
+                            creator=item.get("creator") or rec.get("creator") or "")
+                        new = {"title": meta["title"], "description": meta["description"],
+                               "hashtags": meta["hashtags"]}
+                        if not rec.get("campaign"):   # campaign captions are fixed by the brief
+                            new["post_caption"] = f"{meta['description']} {' '.join(meta['hashtags'])}".strip()
+                        clip.update(new)
+                        idx_path.write_text(json.dumps(clips_list, indent=2, ensure_ascii=False), encoding="utf-8")
+                        detail_path = out_dir / f"{Path(item['file']).stem}.json"
+                        if detail_path.exists():
+                            detail = json.loads(detail_path.read_text(encoding="utf-8"))
+                            detail.update(new)
+                            detail_path.write_text(json.dumps(detail, indent=2, ensure_ascii=False), encoding="utf-8")
+                    build(cfg, con, creators)
+                    self._send_json(200, {"ok": True, "writer": meta["writer"], **new})
+                except Exception as e:
+                    self._send_json(500, {"ok": False, "error": str(e) or "clip not found"})
                 return
 
             if parsed.path == "/api/publish_batch":

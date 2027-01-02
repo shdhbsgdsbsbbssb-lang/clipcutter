@@ -99,7 +99,8 @@ def analyze_url(url: str, cfg: dict, cache: Path, n_moments: int = 12, progress:
         hook_start = max(m.start, peak - 1.0)
         transcript = " ".join(x["w"] for x in m.words)
         chat_near = [msg for s in range(m.peak - 3, m.peak + 8) for msg in chat_samples.get(s, [])]
-        meta = writer.write(transcript, chat_near, cfg, seed=m.peak, title=title, avoid=used)
+        meta = writer.write(transcript, chat_near, cfg, seed=m.peak, title=title, avoid=used,
+                            creator=info.get("uploader") or info.get("channel") or "")
         used.add(meta["hook"].lower())
         moments.append({
             "id": i, "start": m.start, "end": m.end, "peak": float(peak),

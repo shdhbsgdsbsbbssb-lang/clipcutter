@@ -174,7 +174,8 @@ def run(target: str, cfg: dict, chat: str | None = None, out_sub: str = "") -> t
 
         transcript = " ".join(x["w"] for x in m.words)
         chat_near = [msg for s in range(m.peak - 3, m.peak + 8) for msg in chat_samples.get(s, [])]
-        meta = writer.write(transcript, chat_near, cfg, seed=m.peak, title=src.title, avoid=used_hooks)
+        meta = writer.write(transcript, chat_near, cfg, seed=m.peak, title=src.title, avoid=used_hooks,
+                            creator=cfg.get("creator") or src.uploader)
         used_hooks.add(meta["hook"].lower())
 
         clip = {"start": m.start, "end": m.end, "peak": float(peak), "hook_start": hook_start,
@@ -201,7 +202,7 @@ def run(target: str, cfg: dict, chat: str | None = None, out_sub: str = "") -> t
 
         record = {
             "file": out.name, "source": src.url or str(src.video), "source_title": src.title,
-            "creator": src.uploader,
+            "creator": cfg.get("creator") or src.uploader,
             "start": m.start, "end": m.end, "peak": peak, "score": m.score,
             "virality": virality(m.score), "layout": clip.get("layout"), "facecam": clip.get("facecam"),
             "signals": m.reasons, "transcript": transcript, **meta,
